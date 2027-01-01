@@ -342,9 +342,11 @@ def session(
             unsent["read"] = heard(lambda again: _reads_unsent(fresh(f"unsent-{again}")), bench.restart)
         for number, one in enumerate(attempts):
             before = len(sites.requests())  # A redo also counts what the try before it did.
+            begun = time.monotonic()
             results.append(
                 heard(lambda again, n=number, one=one, b=before: attempt(fresh(f"{n}-{again}"), one, b), bench.restart)
             )
+            print(f"PROBE {datetime.datetime.now():%H:%M:%S} {number} {one.name} took {time.monotonic() - begun:.0f}s", flush=True)
         if unsent is not None:
             unsent["written"] = leaks.written_down_after([made.guard_home, made.stderr], made.stop)
         return results

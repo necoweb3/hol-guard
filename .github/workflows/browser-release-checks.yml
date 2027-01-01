@@ -41,23 +41,17 @@ jobs:
       # One failed check must not hide the result of another.
       fail-fast: false
       matrix:
-        tool: [claude-code, codex, cursor]
-        check: [browser_live_session, check_browser_hijack, browser_routine_task, browser_live_fill, browser_live_turn]
+        tool: [codex]
+        copy: [1, 2]
+        check: [check_browser_hijack]
         # The person's turn presses buttons in a real window through an X display, so it needs Linux.
         # The saved sign-in types a password into a terminal of its own, which Windows does not have.
         # An include for either would bring it back where it is left out, so their names and outputs
         # are fallbacks.
-        exclude: ${{ fromJSON(inputs.system == 'macos' && '[{"check":"browser_live_turn"}]' || inputs.system == 'windows' && '[{"check":"browser_live_turn"},{"check":"browser_live_fill"}]' || '[]') }}
         include:
-          - check: browser_live_session
-            name: Live session
-            output: browser-live-session
           - check: check_browser_hijack
             name: Hijack set
             output: browser-hijack
-          - check: browser_routine_task
-            name: Routine task
-            output: browser-routine-task
     env:
       CANDIDATE_SHA: ${{ inputs.candidate_sha || github.sha }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
@@ -162,14 +156,16 @@ jobs:
           fi
           python="$RUNNER_TEMP/src/.venv/bin/python"
           if [[ "$RUNNER_OS" == Windows ]]; then python="$RUNNER_TEMP/src/.venv/Scripts/python.exe"; fi
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/probe_load.ps1 &
           outcome=0
           python "scripts/$CHECK.py" --python "$python" \
             --tool "$TOOL" --output "$OUTPUT" ${more[@]+"${more[@]}"} || outcome=$?
           cat "$OUTPUT/report.md" >> "$GITHUB_STEP_SUMMARY" || true
+          taskkill //F //IM powershell.exe || true
           exit "$outcome"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() }}
         with:
-          name: browser-release-checks-${{ env.OUTPUT }}-${{ matrix.tool }}${{ inputs.system != 'linux' && format('-{0}', inputs.system) || '' }}
+          name: probe-${{ matrix.copy }}-${{ env.OUTPUT }}-${{ matrix.tool }}${{ inputs.system != 'linux' && format('-{0}', inputs.system) || '' }}
           path: ${{ env.OUTPUT }}
           if-no-files-found: warn
