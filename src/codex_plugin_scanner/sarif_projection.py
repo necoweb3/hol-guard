@@ -91,8 +91,8 @@ def _validate(
 
 def project_sarif(
     findings: tuple[Finding, ...],
-) -> tuple[list[ProjectRow], set[int]] | None:
-    """Return ordered SARIF row references and rule members, or supported legacy."""
+) -> tuple[list[ProjectRow], set[int]]:
+    """Return ordered SARIF row references and rule members, from the verified native runtime."""
     if native_process_stop_requested():
         raise NativeSarifProjectionError(_ERROR)
     if not findings:
@@ -140,11 +140,12 @@ def project_sarif(
                 request,
                 output_limit=_MAX_REPLY,
                 deadline=frame_deadline,
+                allow_bundled_helper=True,
             )
             if answer is None and not selected:
                 if native_process_stop_requested():
                     raise NativeSarifProjectionError(_ERROR)
-                return None
+                raise NativeSarifProjectionError(_ERROR)
             if answer is None or not rows or time.monotonic() >= frame_deadline:
                 raise NativeSarifProjectionError(_ERROR)
             frame, identified = _validate(answer, rows, winners)

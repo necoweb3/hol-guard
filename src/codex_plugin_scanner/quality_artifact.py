@@ -17,6 +17,7 @@ from codex_plugin_scanner.verification import VerificationResult, build_verifica
 from codex_plugin_scanner.version import __version__
 
 from .artifact_graph import ArtifactGraphUnavailableError
+from .native_report_render import NativeReportUnavailableError
 from .quality_artifact_verification import QualityArtifactProjectionError, shareable_verification
 from .safe_output import write_text_atomic_no_follow
 
@@ -61,8 +62,8 @@ def build_quality_artifact(
     *,
     raw_score: int | None = None,
 ) -> dict[str, object]:
-    trust = serialize_scan_trust(scan_result)
     try:
+        trust = serialize_scan_trust(scan_result)
         universal = build_universal_result(
             scan_result,
             profile=profile,
@@ -72,7 +73,7 @@ def build_quality_artifact(
             effective_score=scan_result.score,
             verification=build_verification_payload(verification),
         )
-    except ArtifactGraphUnavailableError as error:
+    except (ArtifactGraphUnavailableError, NativeReportUnavailableError) as error:
         raise QualityArtifactProjectionError(f"Submission artifact not written: {error}") from None
     return {
         "schema_version": "plugin-quality.v1",

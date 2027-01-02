@@ -55,7 +55,8 @@ pub(super) fn read_scanner_payload(
                 || *allow_breakaway
                 || !*kill_on_close
                 || command.len() != 3
-                || command[1] != crate::scanner_security_category::wire::LARGE_COMMAND
+                || (command[1] != crate::scanner_security_category::wire::LARGE_COMMAND
+                    && command[1] != crate::scanner_report_render::LARGE_COMMAND)
                 || command[2] != "--stdin"
                 || !same_launcher(&command[0])
             {

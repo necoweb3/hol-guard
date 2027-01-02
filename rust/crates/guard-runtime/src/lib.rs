@@ -1436,6 +1436,7 @@ mod scanner_ecosystem;
 mod scanner_integration_summary;
 mod scanner_pr_comment_projection;
 mod scanner_release_diff;
+mod scanner_report_render;
 mod scanner_rule_guidance;
 mod scanner_sarif_projection;
 mod update_release_candidate_plan;

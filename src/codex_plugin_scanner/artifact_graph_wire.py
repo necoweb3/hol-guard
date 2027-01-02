@@ -8,24 +8,30 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .models import PackageSummary, ScanResult
-from .plugin_release_evidence import public_http_host
-
-
-def _shareable_endpoint(label: str) -> bool:
-    kind, _, value = label.partition(":")
-    if kind.casefold() != "network_destinations" and "://" not in value:
-        return True
-    url = value if "://" in value else "https://" + value
-    if public_http_host(url) is None:
-        return False
-    parsed = urlsplit(url)
-    # Older snapshots used the standard MCP route as well as bare origins.
-    return parsed.path in {"", "/", "/mcp"} and not parsed.query and not parsed.fragment
+from .native_release_check import public_http_hosts
 
 
 def without_private_endpoints(labels: Sequence[str]) -> tuple[str, ...]:
-    """Filter at publication time so local runtime comparisons still see the destination."""
-    return tuple(label for label in labels if _shareable_endpoint(label))
+    """Filter publication candidates in one native request per bounded group."""
+    candidates: dict[str, str] = {}
+    non_endpoints: set[str] = set()
+    for label in labels:
+        kind, _, value = label.partition(":")
+        if kind.casefold() != "network_destinations" and "://" not in value:
+            non_endpoints.add(label)
+            continue
+        url = value if "://" in value else "https://" + value
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
+        if parsed.path in {"", "/", "/mcp"} and not parsed.query and not parsed.fragment:
+            candidates[label] = url
+    urls = list(dict.fromkeys(candidates.values()))
+    hosts = dict(zip(urls, public_http_hosts(urls), strict=True))
+    return tuple(
+        label for label in labels if label in non_endpoints or hosts.get(candidates.get(label, "")) is not None
+    )
 
 
 def _relative(raw: str | None, root: Path) -> str | None:

@@ -6,7 +6,6 @@ import base64
 import json
 import os
 import time
-from collections import Counter
 from collections.abc import Iterator, Sequence
 from importlib.resources import files
 from typing import cast
@@ -67,11 +66,6 @@ def _finding_key(finding: Finding) -> tuple[str | int, ...]:
         finding.remediation is not None,
         finding.remediation or "",
     )
-
-
-def _legacy_groups(findings: tuple[Finding, ...]) -> list[tuple[Finding, int]]:
-    counts = Counter(findings)
-    return [(finding, counts[finding]) for finding in sorted(counts, key=_finding_key)]
 
 
 def _check_budget(deadline: float) -> None:
@@ -209,7 +203,14 @@ def _large_frame(findings: tuple[Finding, ...]) -> list[tuple[Finding, int]]:
         return _wire(packed, len(findings))
 
     reply = runtime_answer(
-        _FEATURE, _COMMAND, request, output_limit=_MAX_REPLY_BYTES, deadline=deadline, bounded_input=True
+        _FEATURE,
+        _COMMAND,
+        request,
+        output_limit=_MAX_REPLY_BYTES,
+        deadline=deadline,
+        bounded_input=True,
+        allow_bundled_helper=True,
+        reject_duplicate_reply_keys=True,
     )
     if reply is None:
         raise NativeContributorReviewUnavailableError(_ERROR)
@@ -236,7 +237,16 @@ def _oversized_equal_range(findings: tuple[Finding, ...], indexes: Sequence[int]
                 "uniform": {"first_ordinal": first, "prior": prior},
             }
 
-        reply = runtime_answer(_FEATURE, _COMMAND, request, output_limit=512, deadline=deadline, bounded_input=True)
+        reply = runtime_answer(
+            _FEATURE,
+            _COMMAND,
+            request,
+            output_limit=512,
+            deadline=deadline,
+            bounded_input=True,
+            allow_bundled_helper=True,
+            reject_duplicate_reply_keys=True,
+        )
         _check_budget(deadline)
         if reply is None or set(reply) != {"schema", "carry"} or reply["schema"] != _SCHEMA:
             raise NativeContributorReviewUnavailableError(_ERROR)
@@ -298,17 +308,14 @@ def _groups(findings: tuple[Finding, ...]) -> list[tuple[Finding, int]]:
             output_limit=_MAX_REPLY_BYTES,
             deadline=deadline,
             bounded_input=True,
+            allow_bundled_helper=True,
+            reject_duplicate_reply_keys=True,
         )
         if selected and len(findings) > _MAX_ROWS:
             if reply is not None:
                 raise NativeContributorReviewUnavailableError(_ERROR)
             return _large_groups(findings)
         if reply is None:
-            if not selected:
-                # Older peers and standalone PyPI wheels keep exact report semantics.
-                if native_process_stop_requested():
-                    raise NativeContributorReviewUnavailableError(_ERROR)
-                return _legacy_groups(findings)
             raise NativeContributorReviewUnavailableError(_ERROR)
         if not selected:
             raise NativeContributorReviewUnavailableError(_ERROR)

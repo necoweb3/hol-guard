@@ -12,21 +12,28 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
 
-from .native_plugin_release_evidence import NativePluginReleaseEvidenceError, compose_if_supported
+from .guard.mdm.runtime_request import runtime_answer
+from .native_capability_projection import _encode
+from .native_plugin_release_evidence import (
+    NativePluginReleaseEvidenceError,
+    compose_required,
+)
+from .native_report_render import (
+    NativeReportUnavailableError,
+    decode_codepoints,
+    project,
+)
 from .plugin_release_evidence import (
-    CLAIM,
-    SCHEMA_VERSION,
-    PluginReleaseEvidence,
-    plugin_release_evidence_json,
-    plugin_release_evidence_sha256,
     project_plugin_release_public_facts,
 )
-from .plugin_release_registration import DEFAULT_ENDPOINT, register_plugin_release_evidence
+from .plugin_release_registration import (
+    DEFAULT_ENDPOINT,
+    register_plugin_release_evidence,
+)
 from .plugin_release_sbom import build_plugin_release_sbom
 from .plugin_release_sbom_admission import NativeReleaseSbomAdmissionError
 
@@ -125,28 +132,12 @@ def evidence_step() -> int:
         else None
     )
     sbom_summary = sbom.summary if sbom is not None else None
-    native = compose_if_supported(facts, sbom_summary)
-    if native is None:
-        # Genuine prior/standalone path or explicitly unsupported public shape,
-        # before any native dispatch. No fallback after selected failure.
-        evidence = PluginReleaseEvidence(
-            schema_version=SCHEMA_VERSION,
-            claim=CLAIM,
-            sensitive_content_included=False,
-            sbom=sbom_summary,
-            **facts,
-        )
-        body = plugin_release_evidence_json(evidence)
-        digest = plugin_release_evidence_sha256(evidence)
-        check_passed = evidence.check_passed
-        projected_weighted_score = evidence.weighted_score
-        supported_runtimes = sum(1 for runtime in evidence.runtimes if runtime.supported)
-    else:
-        body = native.body
-        digest = native.sha256
-        check_passed = native.check_passed
-        projected_weighted_score = native.weighted_score
-        supported_runtimes = native.supported_runtimes
+    native = compose_required(facts, sbom_summary)
+    body = native.body
+    digest = native.sha256
+    check_passed = native.check_passed
+    projected_weighted_score = native.weighted_score
+    supported_runtimes = native.supported_runtimes
 
     # Only write the existing artifacts once the selected composition settles.
     if sbom is None:
@@ -171,7 +162,14 @@ def evidence_step() -> int:
 
 def register_step() -> int:
     if _env("REGISTER_RELEASE") != "true":
-        _write_outputs({"release_status": "disabled", "release_url": "", "offer_url": "", "changes": ""})
+        _write_outputs(
+            {
+                "release_status": "disabled",
+                "release_url": "",
+                "offer_url": "",
+                "changes": "",
+            }
+        )
         return 0
     try:
         result = register_plugin_release_evidence(
@@ -188,11 +186,17 @@ def register_step() -> int:
         print(f"HOL Plugin Release registration unavailable: {type(error).__name__}{detail}")
         result = {"status": "unavailable"}
     status = result.get("status")
-    changes = release_changes(result.get("changes"))
+    try:
+        changes = release_changes(result.get("changes"))
+    except NativeReportUnavailableError:
+        changes = None
     url = result.get("releaseUrl")
     offer = result.get("offerUrl")
     allowed = _env("OFFER_LINE", "true") != "false"
-    offer_url = offer if allowed and isinstance(offer, str) and _is_offer_url(offer) else ""
+    try:
+        offer_url = offer if allowed and isinstance(offer, str) and _is_offer_url(offer) else ""
+    except NativeReportUnavailableError:
+        offer_url = ""
     _write_outputs(
         {
             "release_status": status if isinstance(status, str) else "unavailable",
@@ -204,73 +208,69 @@ def register_step() -> int:
     return 0
 
 
-_FLAG_KINDS = frozenset({"server", "egress", "env", "package", "hooks", "severity", "check"})
-_MAX_FLAGS = 20
+def _release_operation(kind: str, **facts: object) -> object:
+    packed = _encode(
+        {
+            "op": "release_summary",
+            "kind": kind,
+            "python_minor": sys.version_info.minor,
+            **facts,
+        }
+    )
+    if not isinstance(packed, dict):
+        raise NativeReportUnavailableError("invalid release report facts")
+    return project(packed, runtime_answer)
+
+
+def _display_text(value: object) -> str:
+    return decode_codepoints(value, NativeReportUnavailableError("invalid native release report text"))
 
 
 def release_changes(value: object) -> dict[str, object] | None:
-    """What HOL found new since the previous checked release, kept to known flag kinds and short text."""
-
+    """Accept only the bounded native public change projection."""
+    # The native input carries only the service's proposed public display fields.
     if not isinstance(value, Mapping):
         return None
-    previous = value.get("previousVersion")
     flags = value.get("flags")
-    if not isinstance(previous, str) or not previous or not isinstance(flags, list):
+    facts = {
+        "previousVersion": value.get("previousVersion") if isinstance(value.get("previousVersion"), str) else None,
+        "flags": [
+            {
+                "kind": flag.get("kind") if isinstance(flag.get("kind"), str) else None,
+                "text": flag.get("text") if isinstance(flag.get("text"), str) else None,
+            }
+            for flag in flags
+            if isinstance(flag, Mapping)
+        ]
+        if isinstance(flags, list)
+        else None,
+    }
+    reply = _release_operation("changes", value=facts)
+    if reply is None:
         return None
-    kept: list[dict[str, str]] = []
-    for flag in flags:
-        if len(kept) == _MAX_FLAGS:
-            break
-        if not isinstance(flag, Mapping):
-            continue
-        kind, text = flag.get("kind"), flag.get("text")
-        if isinstance(kind, str) and kind in _FLAG_KINDS and isinstance(text, str):
-            plain = "".join(character for character in text if character.isprintable())[:300]
-            if plain:
-                kept.append({"kind": kind, "text": plain})
-    return {"previousVersion": previous[:100], "flags": kept}
-
-
-_OFFER_URL = re.compile(r"https://hol\.org/guard/plugins/promote\?[A-Za-z0-9._~%=&-]{1,300}")
+    if (
+        not isinstance(reply, dict)
+        or reply.keys() != {"previousVersion", "flags"}
+        or not isinstance(reply["flags"], list)
+        or len(reply["flags"]) > 20
+    ):
+        raise NativeReportUnavailableError("invalid native release changes")
+    result = []
+    for flag in reply["flags"]:
+        if not isinstance(flag, dict) or flag.keys() != {"kind", "text"} or not isinstance(flag["kind"], str):
+            raise NativeReportUnavailableError("invalid native release change")
+        result.append({"kind": flag["kind"], "text": _display_text(flag["text"])})
+    return {"previousVersion": _display_text(reply["previousVersion"]), "flags": result}
 
 
 def _is_offer_url(value: object) -> bool:
-    """HOL may only point the line at its own promote page; the text is ours."""
-
-    return isinstance(value, str) and _OFFER_URL.fullmatch(value) is not None
-
-
-_SEVERITY_ORDER = ("none", "info", "low", "medium", "high", "critical")
+    reply = _release_operation("offer", value=value if isinstance(value, str) else None)
+    if type(reply) is not bool:
+        raise NativeReportUnavailableError("invalid native offer URL verdict")
+    return reply
 
 
-def _plain(value: object, *, limit: int = 100) -> str:
-    """Plugin-supplied text as one line with no Markdown or HTML meaning."""
-
-    text = "".join(character for character in str(value) if character.isprintable())[:limit]
-    return re.sub(r"([\\`*_{}\[\]()<>#+!|~&-])", r"\\\1", text)
-
-
-def _annotation(text: str) -> str:
-    """A GitHub workflow command message cannot start a new command or line."""
-
-    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-
-
-def _changes_lines(changes: Mapping[str, object] | None) -> list[str]:
-    if changes is None:
-        return []
-    previous = _plain(changes.get("previousVersion"))
-    flags = changes.get("flags")
-    texts = [str(flag.get("text")) for flag in (flags if isinstance(flags, list) else []) if isinstance(flag, Mapping)]
-    if not texts:
-        return [f"- Changes since {previous}: nothing new to review"]
-    return [
-        f"- Changes since {previous}, review before upgrading:",
-        *(f"  - {_plain(text, limit=300)}" for text in texts),
-    ]
-
-
-def _summary_lines(
+def _project_summary(
     evidence: Mapping[str, object],
     *,
     attestation_url: str,
@@ -278,52 +278,76 @@ def _summary_lines(
     url: str,
     offer_url: str = "",
     changes: Mapping[str, object] | None = None,
-) -> list[str]:
-    runtimes = evidence.get("runtimes")
-    supported = [
-        str(item.get("runtime"))
-        for item in (runtimes if isinstance(runtimes, list) else [])
-        if isinstance(item, Mapping) and item.get("supported") is True
-    ]
-    servers = evidence.get("mcp_servers")
-    server_count = len(servers) if isinstance(servers, list) else 0
-    plugin_name = _plain(evidence.get("plugin_name") or "unnamed")
-    plugin_version = _plain(evidence.get("plugin_version") or "")
-    lines = [
-        "## HOL Plugin Release",
-        "",
-        f"- Plugin: {plugin_name} {plugin_version}".rstrip(),
-        f"- Scan: score {evidence.get('score')} ({evidence.get('grade')}), "
-        f"{evidence.get('findings_total')} findings, highest severity {evidence.get('max_severity')}",
-        f"- Plugin Kit check: {'passed' if evidence.get('check_passed') else 'failed'} "
-        f"({evidence.get('check_errors')} errors, {evidence.get('check_warnings')} warnings)",
-        f"- Packaged for {len(supported)} runtimes: {', '.join(supported) or 'none'}",
-        f"- MCP servers: {server_count}; hooks: {'yes' if evidence.get('hooks') else 'no'}",
-    ]
-    sbom = evidence.get("sbom")
-    if isinstance(sbom, Mapping):
-        lines.append(
-            f"- SBOM: CycloneDX {_plain(sbom.get('spec_version'))}, {_plain(sbom.get('components'))} components, "
-            f"SHA-256 {_plain(sbom.get('sha256'))}"
+    fail_on_check_errors: bool = False,
+    threshold: str = "none",
+) -> tuple[list[str], list[str], str | None]:
+    runtimes, servers, sbom = (evidence.get(key) for key in ("runtimes", "mcp_servers", "sbom"))
+    facts: dict[str, object] = {
+        f"{key}Text": str(evidence.get(key))
+        for key in (
+            "score",
+            "grade",
+            "findings_total",
+            "max_severity",
+            "check_errors",
+            "check_warnings",
+            "claim",
         )
-    else:
-        lines.append("- SBOM: none, no package-lock.json, uv.lock, pinned requirements or launched packages found")
-    lines.extend(_changes_lines(changes))
-    if attestation_url:
-        lines.append(f"- Provenance attestation: {attestation_url}")
-    if status == "disabled":
-        lines.append("- HOL listing: not sent (register_release is off)")
-    elif url:
-        lines.append(f"- HOL listing: {status}, {url}")
-    else:
-        lines.append(f"- HOL listing: {status}")
-    if _is_offer_url(offer_url):
-        lines.append(
-            f"- HOL Blue adds full owner insights and the checkmark to this listing: {offer_url} "
-            "(at most once in 28 days; set `offer_line: false` to hide it)"
-        )
-    lines.extend(["", f"_{evidence.get('claim')}_", ""])
-    return lines
+    }
+    facts.update(
+        plugin_nameText=str(evidence.get("plugin_name") or "unnamed"),
+        plugin_versionText=str(evidence.get("plugin_version") or ""),
+        check_passed=bool(evidence.get("check_passed")),
+        check_passed_is_true=evidence.get("check_passed") is True,
+        max_severity=evidence.get("max_severity") if isinstance(evidence.get("max_severity"), str) else None,
+        hooks=bool(evidence.get("hooks")),
+        runtimes=[
+            {
+                "runtimeText": str(item.get("runtime")),
+                "supported": item.get("supported") is True,
+            }
+            for item in runtimes
+            if isinstance(item, Mapping)
+        ]
+        if isinstance(runtimes, list)
+        else [],
+        server_count=len(servers) if isinstance(servers, list) else 0,
+        sbom={f"{key}Text": str(sbom.get(key)) for key in ("spec_version", "components", "sha256")}
+        if isinstance(sbom, Mapping)
+        else None,
+    )
+    change_facts = None
+    if changes is not None:
+        flags = changes.get("flags")
+        change_facts = {
+            "previousVersionText": str(changes.get("previousVersion")),
+            "flagTexts": [str(flag.get("text")) for flag in flags if isinstance(flag, Mapping)]
+            if isinstance(flags, list)
+            else [],
+        }
+    reply = _release_operation(
+        "summary",
+        evidence=facts,
+        attestation_url=attestation_url,
+        status=status,
+        url=url,
+        offer_url=offer_url,
+        changes=change_facts,
+        fail_on_check_errors=fail_on_check_errors,
+        threshold=threshold,
+    )
+    if (
+        not isinstance(reply, dict)
+        or reply.keys() != {"lines", "annotations", "gate"}
+        or not isinstance(reply["lines"], list)
+        or not isinstance(reply["annotations"], list)
+    ):
+        raise NativeReportUnavailableError("invalid native release summary")
+    return (
+        [_display_text(line) for line in reply["lines"]],
+        [_display_text(line) for line in reply["annotations"]],
+        None if reply["gate"] is None else _display_text(reply["gate"]),
+    )
 
 
 def summary_step() -> int:
@@ -331,37 +355,30 @@ def summary_step() -> int:
     if not isinstance(evidence, Mapping):
         raise ValueError("release evidence must be a JSON object")
     try:
-        changes = release_changes(json.loads(_env("CHANGES"))) if _env("CHANGES") else None
+        raw_changes = json.loads(_env("CHANGES")) if _env("CHANGES") else None
     except ValueError:
-        changes = None
-    lines = _summary_lines(
+        raw_changes = None
+    changes = release_changes(raw_changes)
+    lines, annotations, gate = _project_summary(
         evidence,
         attestation_url=_env("ATTESTATION_URL"),
         status=_env("RELEASE_STATUS") or "unavailable",
         url=_env("RELEASE_URL"),
         offer_url=_env("OFFER_URL"),
         changes=changes,
+        fail_on_check_errors=_env("FAIL_ON_CHECK_ERRORS", "true") == "true",
+        threshold=_env("FAIL_ON_SEVERITY", "none"),
     )
-    flags = changes.get("flags") if changes else None
-    for flag in flags if isinstance(flags, list) else []:
-        print(f"::warning title=HOL Plugin Release::{_annotation(str(flag.get('text')))}")
+    for annotation in annotations:
+        print(annotation)
     summary_path = _env("GITHUB_STEP_SUMMARY")
     if summary_path:
         with Path(summary_path).open("a", encoding="utf-8") as handle:
             handle.write("\n".join(lines))
     else:
         print("\n".join(lines))
-    if _env("FAIL_ON_CHECK_ERRORS", "true") == "true" and evidence.get("check_passed") is not True:
-        print("The Plugin Kit check reported errors; see `hol-guard plugin check` locally.", file=sys.stderr)
-        return 1
-    threshold = _env("FAIL_ON_SEVERITY", "none")
-    severity = evidence.get("max_severity")
-    if (
-        threshold in _SEVERITY_ORDER[1:]
-        and severity in _SEVERITY_ORDER
-        and _SEVERITY_ORDER.index(str(severity)) >= _SEVERITY_ORDER.index(threshold)
-    ):
-        print(f'Findings met or exceeded the "{threshold}" severity threshold.', file=sys.stderr)
+    if gate is not None:
+        print(gate, file=sys.stderr)
         return 1
     return 0
 
@@ -376,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         return _STEPS[args[0]]()
-    except NativePluginReleaseEvidenceError:
+    except (NativePluginReleaseEvidenceError, NativeReportUnavailableError):
         print("Could not build native release evidence.", file=sys.stderr)
         return 2
     except NativeReleaseSbomAdmissionError as error:

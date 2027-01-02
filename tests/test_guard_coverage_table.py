@@ -10,7 +10,7 @@ import pytest
 
 
 def test_static_coverage_table_replies_are_independent() -> None:
-    from codex_plugin_scanner import guard_coverage_bridge as coverage
+    from tests import guard_coverage_historical_oracle as coverage
 
     selections = [("codex", ("shell", "prompt", "shell")), ("unknown", ("prompt",))]
     first = coverage._legacy_projection(selections)
@@ -26,7 +26,7 @@ def test_static_coverage_table_replies_are_independent() -> None:
 def test_static_coverage_table_withholds_claims_on_asset_mismatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
-    from codex_plugin_scanner import guard_coverage_bridge as coverage
+    from tests import guard_coverage_historical_oracle as coverage
 
     directory = coverage.files("codex_plugin_scanner.guard.contracts")
     table = "scanner-guard-coverage-table.v1.json"
@@ -47,13 +47,16 @@ def test_static_coverage_table_withholds_claims_on_asset_mismatch(
 
 
 def test_windows_line_endings_keep_exact_declared_claims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from codex_plugin_scanner import guard_coverage_bridge as coverage
+    from tests import guard_coverage_historical_oracle as coverage
 
     selection = [("codex", ("prompt", "shell"))]
     expected = coverage._legacy_projection(selection)
     assert expected[0]
     directory = coverage.files("codex_plugin_scanner.guard.contracts")
-    for name in ("scanner-guard-coverage-table.v1.json", "harness-protection-contracts.v1.json"):
+    for name in (
+        "scanner-guard-coverage-table.v1.json",
+        "harness-protection-contracts.v1.json",
+    ):
         (tmp_path / name).write_bytes(directory.joinpath(name).read_bytes().replace(b"\n", b"\r\n"))
     monkeypatch.setattr(coverage, "files", lambda _package: tmp_path)
     coverage._coverage_table.cache_clear()

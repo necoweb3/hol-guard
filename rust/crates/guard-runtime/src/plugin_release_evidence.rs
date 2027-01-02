@@ -2,7 +2,8 @@
 //! No raw manifest, command arguments, URL queries, header values, scanner
 //! findings, source paths, identity credentials, or checkout access here.
 
-use guard_contracts::{write_canonical_json, write_json_string};
+use guard_contracts::write_canonical_json;
+use guard_runtime_pyjson::{escaped_code_points, SURROGATE_ESCAPE};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Number, Value};
@@ -115,7 +116,7 @@ struct Facts {
 }
 
 fn within(text: &str, max: usize) -> bool {
-    !text.is_empty() && text.chars().count() <= max
+    !text.is_empty() && escaped_code_points(text).count() <= max
 }
 
 fn optional_within(text: Option<&str>, max: usize) -> bool {
@@ -240,7 +241,7 @@ impl Facts {
             && self
                 .runtimes
                 .iter()
-                .all(|runtime| runtime.runtime.chars().count() <= 64)
+                .all(|runtime| escaped_code_points(&runtime.runtime).count() <= 64)
             && self.mcp_servers.len() <= 50
             && self.mcp_servers.iter().all(Server::valid)
             && UTC_STAMP.is_match(&self.generated_at)
@@ -261,26 +262,69 @@ impl Facts {
 /// This schema has only JSON integers, booleans, nulls, strings and containers.
 /// Use the existing shared CPython string writer; sort keys explicitly, even
 /// if the serde_json map's internal ordering changes.
-fn pretty(value: &Value, depth: usize, out: &mut Vec<u8>) {
+pub(crate) fn string(text: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    for point in escaped_code_points(text) {
+        match point {
+            0x22 => out.extend_from_slice(br#"\""#),
+            0x5c => out.extend_from_slice(br#"\\"#),
+            8 => out.extend_from_slice(br#"\b"#),
+            9 => out.extend_from_slice(br#"\t"#),
+            10 => out.extend_from_slice(br#"\n"#),
+            12 => out.extend_from_slice(br#"\f"#),
+            13 => out.extend_from_slice(br#"\r"#),
+            0x20..=0x7e => out.push(point as u8),
+            0..=0xffff => out.extend_from_slice(format!("\\u{point:04x}").as_bytes()),
+            _ => {
+                let value = point - 0x10000;
+                let hi = 0xd800 + (value >> 10);
+                let lo = 0xdc00 + (value & 0x3ff);
+                out.extend_from_slice(format!("\\u{hi:04x}\\u{lo:04x}").as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+}
+fn encoded_scalar_tree(value: &mut Value) {
+    match value {
+        Value::String(text) => {
+            *text = text.replace(
+                SURROGATE_ESCAPE,
+                &format!("{SURROGATE_ESCAPE}{SURROGATE_ESCAPE}"),
+            )
+        }
+        Value::Array(rows) => rows.iter_mut().for_each(encoded_scalar_tree),
+        Value::Object(rows) => rows.values_mut().for_each(encoded_scalar_tree),
+        _ => {}
+    }
+}
+pub(crate) fn pretty(value: &Value, depth: usize, out: &mut Vec<u8>) {
+    write_python(value, depth, true, out);
+}
+fn write_python(value: &Value, depth: usize, pretty: bool, out: &mut Vec<u8>) {
     let indent = |depth: usize, out: &mut Vec<u8>| {
-        out.extend(std::iter::repeat_n(b' ', depth * 2));
+        if pretty {
+            out.push(b'\n');
+            out.extend(std::iter::repeat_n(b' ', depth * 2));
+        }
     };
     match value {
         Value::Object(map) if !map.is_empty() => {
             out.push(b'{');
             let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
+            keys.sort_by(|a, b| escaped_code_points(a).cmp(escaped_code_points(b)));
             for (index, key) in keys.into_iter().enumerate() {
                 if index != 0 {
                     out.push(b',');
                 }
-                out.push(b'\n');
                 indent(depth + 1, out);
-                write_json_string(key, out);
-                out.extend_from_slice(b": ");
-                pretty(&map[key], depth + 1, out);
+                string(key, out);
+                out.push(b':');
+                if pretty {
+                    out.push(b' ');
+                }
+                write_python(&map[key], depth + 1, pretty, out);
             }
-            out.push(b'\n');
             indent(depth, out);
             out.push(b'}');
         }
@@ -290,19 +334,16 @@ fn pretty(value: &Value, depth: usize, out: &mut Vec<u8>) {
                 if index != 0 {
                     out.push(b',');
                 }
-                out.push(b'\n');
                 indent(depth + 1, out);
-                pretty(item, depth + 1, out);
+                write_python(item, depth + 1, pretty, out);
             }
-            out.push(b'\n');
             indent(depth, out);
             out.push(b']');
         }
-        Value::String(text) => write_json_string(text, out),
+        Value::String(text) => string(text, out),
         _ => out.extend_from_slice(value.to_string().as_bytes()),
     }
 }
-
 /// Internal launch-coordinate digest for callers that already hold filtered
 /// public parts. No runtime operation accepts raw command arguments.
 #[cfg(test)]
@@ -364,21 +405,39 @@ pub(crate) fn compose(bytes: &[u8]) -> Result<Value, String> {
     if !strict_shape(&strict) {
         return Err(INVALID.into());
     }
-    let raw: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    let mut raw: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
     let mut binding = Vec::new();
     write_canonical_json(&raw, &mut binding).map_err(|_| INVALID)?;
     let request_sha256 = hex::encode(Sha256::digest(&binding));
+    encoded_scalar_tree(&mut raw);
+    compose_value(raw, request_sha256, true)
+}
+
+/// The authenticated, bounded report route already carries injective text facts.
+pub(crate) fn compose_encoded(input: &guard_runtime_pyjson::PyVal) -> Result<Value, String> {
+    if !strict_shape(input) {
+        return Err(INVALID.into());
+    }
+    let raw = input.to_json().ok_or(INVALID)?;
+    let mut binding = Vec::new();
+    write_python(&raw, 0, false, &mut binding);
+    let request_sha256 = hex::encode(Sha256::digest(&binding));
+    compose_value(raw, request_sha256, false)
+}
+fn compose_value(raw: Value, request_sha256: String, standalone: bool) -> Result<Value, String> {
     let mut facts: Facts = serde_json::from_value(raw).map_err(|_| INVALID)?;
     if !facts.valid() {
         return Err(INVALID.into());
     }
-    facts.check_codes.sort();
+    facts
+        .check_codes
+        .sort_by(|a, b| escaped_code_points(a).cmp(escaped_code_points(b)));
     facts.check_codes.dedup();
     facts.check_codes.truncate(50);
     // Stable sort preserves duplicate equal runtime names in source order.
-    facts
-        .runtimes
-        .sort_by(|left, right| left.runtime.cmp(&right.runtime));
+    facts.runtimes.sort_by(|left, right| {
+        escaped_code_points(&left.runtime).cmp(escaped_code_points(&right.runtime))
+    });
     // Server order was established by the original raw names before privacy
     // redaction. In particular, two or more withheld names cannot be resorted
     // from their public replacement strings.
@@ -410,7 +469,7 @@ pub(crate) fn compose(bytes: &[u8]) -> Result<Value, String> {
         "supported_runtimes": supported,
     });
     // Standalone Kit responses use the 16 MiB isolated launcher output limit.
-    if serde_json::to_vec(&result).map_err(|_| INVALID)?.len() >= 16 * 1024 * 1024 {
+    if standalone && serde_json::to_vec(&result).map_err(|_| INVALID)?.len() >= 16 * 1024 * 1024 {
         return Err(INVALID.into());
     }
     Ok(result)

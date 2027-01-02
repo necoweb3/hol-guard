@@ -12,10 +12,15 @@ from urllib.request import Request, urlopen
 
 from .evidence_lifetime import parse_timestamp
 from .github_request import REQUEST_TIMEOUT_SECONDS, github_request_json
-from .markdown_support import escape_markdown_text
-from .models import SEVERITY_ORDER, Finding, ScanResult, max_severity
+from .guard.mdm.runtime_request import runtime_answer
+from .models import SEVERITY_ORDER, Finding, ScanResult
+from .native_capability_projection import _encode
+from .native_report_render import (
+    NativeReportUnavailableError,
+    decode_codepoints,
+    project,
+)
 from .pr_comment_projection import ScanProjection, project_scan, project_verify
-from .pr_comment_rendering import render_breakdown, render_findings_section, render_overview
 from .universal_result import build_scan_decision_metadata
 
 PR_COMMENT_MARKER = "<!-- hol-guard-pr-comment -->"
@@ -81,18 +86,12 @@ def build_scan_quality_signals(
     collected_at = parse_timestamp(result.timestamp)
     current_time = now or datetime.now(timezone.utc)
     if _projection is None:
-        evidence_age = _format_evidence_age(collected_at, current_time)
-        first_remediation = next(
-            (finding.remediation for finding in _sorted_findings(result.findings) if finding.remediation),
-            None,
-        )
-    else:
-        evidence_age = _projection.age
-        first_remediation = (
-            None
-            if _projection.first_remediation is None
-            else result.findings[_projection.first_remediation].remediation
-        )
+        age = None if collected_at is None else int((current_time - collected_at).total_seconds())
+        _projection = project_scan(result.findings, limit=0, detailed=False, passed=True, age=age)
+    evidence_age = _projection.age
+    first_remediation = (
+        None if _projection.first_remediation is None else result.findings[_projection.first_remediation].remediation
+    )
     return ScanQualitySignals(
         score_delta=resolved_effective_score - resolved_raw_score,
         check_coverage_percent=int(coverage["checkCoveragePercent"]),
@@ -105,17 +104,19 @@ def build_scan_quality_signals(
     )
 
 
-def _format_evidence_age(collected_at: datetime | None, now: datetime) -> str:
-    if collected_at is None:
-        return "unknown"
-    age_seconds = max(0, int((now - collected_at).total_seconds()))
-    if age_seconds < 60:
-        return "0m"
-    if age_seconds < 3600:
-        return f"{age_seconds // 60}m"
-    if age_seconds < 86400:
-        return f"{age_seconds // 3600}h"
-    return f"{age_seconds // 86400}d"
+def _finding_fact(finding: Finding, *, detailed: bool, first: bool = False) -> dict[str, object]:
+    facts: dict[str, object] = {
+        "file_path": finding.file_path,
+        "line_number": finding.line_number,
+        "title": finding.title,
+    }
+    if not first:
+        facts["severity"] = finding.severity.value
+    if detailed and not first:
+        facts["rule_id"] = finding.rule_id
+    if detailed or first:
+        facts["remediation"] = finding.remediation
+    return facts
 
 
 def _sorted_findings(findings: tuple[Finding, ...]) -> list[Finding]:
@@ -188,6 +189,19 @@ def should_manage_pr_comment(
     return event_name in {"pull_request", "pull_request_target"}
 
 
+def _render_comment(body: dict[str, object]) -> str:
+    # URL encoding historically rejects unpaired surrogates, unlike Markdown
+    # display fields. Validate the URL input without replacing display data.
+    repository = body["listing_repository"]
+    if isinstance(repository, str):
+        repository.encode("utf-8")
+    packed = _encode(body)
+    if not isinstance(packed, dict):
+        raise NativeReportUnavailableError("invalid native comment facts")
+    result = project(packed, runtime_answer)
+    return decode_codepoints(result, NativeReportUnavailableError("invalid native PR report"))
+
+
 def build_scan_pr_comment_body(
     *,
     result: ScanResult,
@@ -208,25 +222,17 @@ def build_scan_pr_comment_body(
     collected = parse_timestamp(result.timestamp)
     age = None if collected is None else int((scan_now - collected).total_seconds())
     ordered = tuple(_sorted_findings(result.findings))
-    limit = max(0, min(max_findings_to_render, 20))
     projection = project_scan(
         ordered,
-        limit=limit,
+        limit=max(0, min(max_findings_to_render, 20)),
         detailed=True,
         passed=policy_pass and not requirements,
         age=age,
     )
-    if projection is None:
-        severity = max_severity(result.findings)
-        severity_label = severity.value if severity is not None else "none"
-        passed = policy_pass and not requirements
-        selected = ordered[:limit]
-        first_fix = next((finding for finding in ordered if finding.remediation), None)
-    else:
-        severity_label = ("none", "info", "low", "medium", "high", "critical")[projection.severity]
-        passed = projection.passed
-        selected = tuple(ordered[index] for index, _ in projection.rows)
-        first_fix = ordered[projection.first_remediation] if projection.first_remediation is not None else None
+    selected = tuple(ordered[index] for index, _ in projection.rows)
+    first = selected[0] if selected else None
+    if projection.first_remediation is not None:
+        first = ordered[projection.first_remediation]
     quality = build_scan_quality_signals(
         replace(result, findings=ordered),
         raw_score=raw_score,
@@ -235,43 +241,49 @@ def build_scan_pr_comment_body(
         now=scan_now,
         _projection=projection,
     )
-    lines = [
-        PR_COMMENT_MARKER,
-        *render_overview(
-            result,
-            passed=passed,
-            requirements=requirements,
-            minimum_score=minimum_score,
-            severity=severity_label,
-            coverage=quality.check_coverage_percent,
-            first=first_fix or (selected[0] if selected else None),
-        ),
-        *(["", release_line] if release_line else []),
-        *render_findings_section(selected, len(ordered), detailed=style == "detailed"),
-        "",
-        *render_breakdown(result),
-        *([f"- Adjustment to raw score: `{quality.score_delta:+d}` points"] if quality.score_delta else []),
-        f"- Policy profile: `{escape_markdown_text(profile)}`",
-        f"- Confidence: `{quality.confidence}`",
-        f"- Evidence freshness: `{quality.freshness}` · Age at scan: `{quality.evidence_age}`",
-    ]
-    if result.scope == "repository" and (result.plugin_results or result.skipped_targets):
-        lines.append(f"- Local plugins: {len(result.plugin_results)} · Skipped entries: {len(result.skipped_targets)}")
-    lines.extend(["", "</details>"])
-    if listing_hint_repository:
-        lines.extend(_render_listing_hint(listing_hint_repository))
-    return "\n".join(lines)
-
-
-def _render_listing_hint(repository: str) -> list[str]:
-    attribution = {"utm_source": "hol_marketplace", "utm_medium": "plugins_pr_comment"}
-    query = urlencode({"repo": repository, **attribution})
-    limits_query = urlencode({**attribution, "utm_content": "scan_limits"})
-    return [
-        "",
-        f"[View listing and advisories]({HOL_PLUGINS_LISTING_URL}?{query}) · "
-        f"[What the scan can and cannot detect]({HOL_PLUGINS_SCAN_LIMITS_URL}?{limits_query})",
-    ]
+    return _render_comment(
+        {
+            "op": "pr_scan_comment",
+            "findings": [_finding_fact(f, detailed=style == "detailed") for f in selected],
+            "count": len(ordered),
+            "first": None if first is None else _finding_fact(first, detailed=False, first=True),
+            "severity": ("none", "info", "low", "medium", "high", "critical")[projection.severity],
+            "passed": projection.passed,
+            "score": result.score,
+            "grade": result.grade,
+            "categories": [
+                {
+                    "name": category.name,
+                    "checks": [
+                        {
+                            "points": check.points,
+                            "max_points": check.max_points,
+                            "applicable": check.applicable,
+                            "completed": check.completed,
+                        }
+                        for check in category.checks
+                    ],
+                }
+                for category in result.categories
+            ],
+            "scope": result.scope,
+            "plugin_count": len(result.plugin_results),
+            "skipped_count": len(result.skipped_targets),
+            "quality": {
+                "score_delta": quality.score_delta,
+                "coverage": quality.check_coverage_percent,
+                "confidence": quality.confidence,
+                "freshness": quality.freshness,
+                "age": quality.evidence_age,
+            },
+            "profile": profile,
+            "detailed": style == "detailed",
+            "listing_repository": listing_hint_repository,
+            "release_line": release_line,
+            "requirements": list(requirements),
+            "minimum_score": minimum_score,
+        },
+    )
 
 
 def build_verify_pr_comment_body(
@@ -281,45 +293,34 @@ def build_verify_pr_comment_body(
     max_findings_to_render: int,
     listing_hint_repository: str = "",
 ) -> str:
-    verify_pass = bool(verification_payload.get("verify_pass"))
     cases = verification_payload.get("cases", [])
     case_items = cast(list[object], cases) if isinstance(cases, list) else []
     projection = project_verify(
-        case_items, limit=max_findings_to_render, detailed=style == "detailed", passed=verify_pass
+        case_items,
+        limit=max_findings_to_render,
+        detailed=style == "detailed",
+        passed=bool(verification_payload.get("verify_pass")),
     )
-    check_count = len(case_items)
-    if projection is not None:
-        verify_pass = projection.passed
-        check_count = projection.total
-    status = "pass" if verify_pass else "blocked"
-    lines = [
-        PR_COMMENT_MARKER,
-        "## Guard verification",
-        "",
-        f"- Verdict: `{status}`",
-        f"- Checks: `{check_count}`",
+    facts = [
+        {
+            "component": str(case.get("component") or "unknown"),
+            "name": str(case.get("name") or "unnamed"),
+            "message": str(case.get("message") or ""),
+            "passed": passed,
+        }
+        for ordinal, passed in projection.rows
+        for case in (cast(dict[str, object], case_items[ordinal]),)
     ]
-    if style == "detailed":
-        if projection is None:
-            selected = [
-                (case, bool(case.get("passed")))
-                for case in case_items[:max_findings_to_render]
-                if isinstance(case, dict)
-            ]
-        else:
-            selected = [(cast(dict[str, object], case_items[ordinal]), passed) for ordinal, passed in projection.rows]
-        for case, passed in selected:
-            component = str(case.get("component") or "unknown")
-            name = str(case.get("name") or "unnamed")
-            message = str(case.get("message") or "")
-            icon = "✅" if passed else "⚠️"
-            lines.append(
-                f"- {icon} `{escape_markdown_text(component)}` {escape_markdown_text(name)}: "
-                f"{escape_markdown_text(message)}"
-            )
-    if listing_hint_repository:
-        lines.extend(_render_listing_hint(listing_hint_repository))
-    return "\n".join(lines)
+    return _render_comment(
+        {
+            "op": "pr_verify_comment",
+            "cases": facts,
+            "verify_pass": projection.passed,
+            "count": projection.total,
+            "detailed": style == "detailed",
+            "listing_repository": listing_hint_repository,
+        },
+    )
 
 
 def upsert_pr_comment(

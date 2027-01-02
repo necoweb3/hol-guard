@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from .markdown_support import escape_markdown_text
-from .models import Finding, ScanResult
+from codex_plugin_scanner.markdown_support import escape_markdown_text
+from codex_plugin_scanner.models import Finding, ScanResult
 
 
 def _text(value: str, limit: int = 220) -> str:

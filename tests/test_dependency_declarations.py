@@ -239,8 +239,6 @@ def test_selected_dependency_runtime_preserves_unknown_state(
         _feature: str,
         _command: str,
         prepare: Callable[[], str | None],
-        *,
-        on_dispatch: Callable[[], None],
         **_kwargs: object,
     ) -> None:
         wire = prepare()
@@ -248,14 +246,10 @@ def test_selected_dependency_runtime_preserves_unknown_state(
             assert wire is None
             return
         assert wire is not None
-        on_dispatch()
         if failure == "recursive_reply":
             raise RecursionError("synthetic excessive nesting")
 
-    def no_legacy(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("Selected native projection must not silently run the compatibility projector")
-
-    monkeypatch.setattr(module, "_compatibility_projection", no_legacy)
+    assert not hasattr(module, "_compatibility_projection")
     monkeypatch.setattr(module, "runtime_answer", unavailable)
     assert read_dependency_declarations(tmp_path) == ((), True)
 
@@ -298,17 +292,23 @@ def test_installed_dependency_declarations_match_public_cli_report(
         assert main(args) == 0
         return json.loads(capsys.readouterr().out)["universal"]["artifactGraph"]
 
-    def not_available(*_args: object, **_kwargs: object) -> None:
-        return None
+    # The historical grouping is an independent test oracle only. The
+    # production module must not retain any compatibility implementation.
+    def historical_projection(facts):
+        from codex_plugin_scanner.models import DependencyDeclaration
+
+        scopes = {}
+        for entries, _incomplete in facts:
+            for ecosystem, identity, scope in entries:
+                scopes.setdefault((ecosystem, identity), set()).add(scope)
+        rows = [DependencyDeclaration(eco, tuple(sorted(value))) for (eco, _), value in scopes.items()]
+        return tuple(sorted(rows)[:128]), any(missing for _, missing in facts) or len(rows) > 128
 
     with monkeypatch.context() as patch:
-        patch.setattr(module, "runtime_answer", not_available)
+        patch.setattr(module, "_project_declarations", historical_projection)
         expected = scan_graph()
 
-    def no_legacy(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("Matching runtime did not own dependency declaration projection")
-
-    monkeypatch.setattr(module, "_compatibility_projection", no_legacy)
+    assert not hasattr(module, "_compatibility_projection")
     actual = scan_graph()
     assert actual == expected
     assert actual["truncated"] is False

@@ -4,23 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 
+from .guard.mdm.runtime_request import runtime_answer
 from .guard.strict_json_pairs import unique_json_object
+from .native_capability_projection import _encode
+from .native_report_render import NativeReportUnavailableError, project
 from .plugin_release_evidence import CLAIM, SCHEMA_VERSION, McpServerSurface, RuntimeSupport
 from .plugin_release_sbom import SbomSummary
 
-_FEATURE = "native-plugin-release-evidence-v1"
 _REQUEST_SCHEMA = "guard.plugin-release-public-facts.v1"
 _RESULT_SCHEMA = "guard.plugin-release-evidence-result.v1"
 _UNAVAILABLE = "native_plugin_release_evidence_unavailable"
-# Standalone native read_stdin_bounded contract (guard-contracts).
-_MAX_REQUEST = 6 * 1024 * 1024
-# Existing Kit isolated launcher output limit, not a new product size cap.
-_MAX_OUTPUT = 16 * 1024 * 1024
-_TIMEOUT_SECONDS = 120.0
 _PUBLIC_FIELDS = frozenset(
     {
         "repository",
@@ -71,17 +67,6 @@ def _invalid() -> NativePluginReleaseEvidenceError:
     return NativePluginReleaseEvidenceError(_UNAVAILABLE)
 
 
-def _scalar_unicode(value: object) -> bool:
-    """Rust accepts Unicode scalar values, not Python's explicit surrogate code units."""
-    if isinstance(value, str):
-        return not any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
-    if isinstance(value, Mapping):
-        return all(_scalar_unicode(key) and _scalar_unicode(item) for key, item in value.items())
-    if isinstance(value, (tuple, list)):
-        return all(_scalar_unicode(item) for item in value)
-    return True
-
-
 def _public_wire(facts: Mapping[str, object], sbom: SbomSummary | None) -> dict[str, object]:
     # Only the original projector's known public fields. No generic check report,
     # arbitrary object conversion, raw command/args, URLs, headers or scanner payload.
@@ -108,14 +93,6 @@ def _public_wire(facts: Mapping[str, object], sbom: SbomSummary | None) -> dict[
 
 def _serialized(wire: Mapping[str, object]) -> str:
     return json.dumps(wire, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
-
-
-def _output_bound(input_bytes: int) -> int:
-    # The typed document contains at most four nested containers, all strings
-    # already ASCII-escaped in input. Pretty indentation plus separators adds
-    # at most O(10) bytes per item, then the body is itself JSON-string escaped.
-    # A generous 16x plus fixed envelope overhead safely covers this depth.
-    return 16 * input_bytes + 4096
 
 
 def _reject_noninteger(_value: str) -> object:
@@ -191,55 +168,12 @@ def _bound_document(reply: object, wire: Mapping[str, object], input_text: str) 
     return NativeReleaseDocument(body, digest, check_passed, weighted, supported)
 
 
-def compose_if_supported(facts: Mapping[str, object], sbom: SbomSummary | None) -> NativeReleaseDocument | None:
-    """None only before dispatch: older standalone lane or exact unsupported wire shape.
-
-    Once a compatible advertised runtime is selected and started, all failures
-    are fixed refusals. Never retry through Python after uncertain native output.
-    """
-    from .guard.native_runtime import _run_native_process_result, native_runtime_status
-
-    # Check Python code units *before* JSON roundtrip can combine explicit
-    # surrogate pairs into scalar values and change historic sort/truncation.
+def compose_required(facts: Mapping[str, object], sbom: SbomSummary | None) -> NativeReleaseDocument:
+    """Compose only through the authenticated, request-bound native report route."""
     wire = _public_wire(facts, sbom)
-    if not _scalar_unicode(wire):
-        return None
-    # Normalize tuple fields only after checking the actual Python code points.
-    input_text = _serialized(wire)
-    wire = json.loads(input_text)
-    input_bytes = len(input_text)  # ASCII-only representation.
-    output_bound = _output_bound(input_bytes)
-    if input_bytes > _MAX_REQUEST or output_bound > _MAX_OUTPUT:
-        # Historic public reports can exceed the standalone native lane's
-        # bounded transport. Use exact pure compatibility before any send;
-        # never expose an incomplete release document or discard a field.
-        return None
-    status = native_runtime_status()
-    if (
-        not status.available
-        or not status.compatible
-        or status.identity is None
-        or status.capabilities is None
-        or _FEATURE not in status.capabilities.features
-    ):
-        return None
     try:
-        completed = _run_native_process_result(
-            status.identity.path,
-            ("plugin-release-evidence", "--stdin"),
-            input_text=input_text,
-            timeout_seconds=_TIMEOUT_SECONDS,
-            output_limit=output_bound,
-            bounded_input_deadline=time.monotonic() + _TIMEOUT_SECONDS,
-        )
-    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        input_text = _serialized(wire)
+        reply = project({"op": "release_evidence_compose", "facts": _encode(wire)}, runtime_answer)
+    except (NativeReportUnavailableError, OSError, RuntimeError, TypeError, ValueError) as error:
         raise _invalid() from error
-    if (
-        completed.returncode != 0
-        or completed.timed_out
-        or completed.output_limit_exceeded
-        or completed.containment_failed
-        or completed.capture_incomplete
-    ):
-        raise _invalid()
-    return _bound_document(_response_json(completed.stdout), wire, input_text)
+    return _bound_document(reply, wire, input_text)

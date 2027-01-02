@@ -115,7 +115,6 @@ _RankMaps = tuple[dict[str, int], dict[str, int], dict[int, int]]
 @dataclass(slots=True)
 class _Ranking:
     maps: _RankMaps | None = None
-    selected: bool = False
 
 
 @dataclass(slots=True)
@@ -129,7 +128,6 @@ class _ScanRequest:
     ranking: _Ranking
 
     def __call__(self) -> dict[str, object]:
-        self.ranking.selected = True
         _check()
         if self.ranking.maps is None:
             self.ranking.maps = _ranked(self.findings)
@@ -160,7 +158,7 @@ class _ScanRequest:
 
 def project_scan(
     findings: tuple[Finding, ...], *, limit: int, detailed: bool, passed: bool, age: int | None
-) -> ScanProjection | None:
+) -> ScanProjection:
     """Project an entire scan comment, retaining raw evidence in the caller."""
     _check()
     total = len(findings)
@@ -180,9 +178,6 @@ def project_scan(
             request = _ScanRequest(findings, start, frame, prior, age, sent, ranking)
             deadline = time.monotonic() + _TIMEOUT
             reply = runtime_answer(_FEATURE, _COMMAND, request, output_limit=_MAX_REPLY, deadline=deadline)
-            if reply is None and not ranking.selected:
-                _check()
-                return None
             if reply is None or time.monotonic() >= deadline:
                 raise NativePrCommentProjectionError(_ERROR)
             if (
@@ -238,13 +233,12 @@ def project_scan(
     )
 
 
-def project_verify(cases: list[object], *, limit: int, detailed: bool, passed: bool) -> VerifyProjection | None:
+def project_verify(cases: list[object], *, limit: int, detailed: bool, passed: bool) -> VerifyProjection:
     """Select presentation rows after applying the original, unfiltered slice."""
     _check()
     total = len(cases)
     stop = _end(total, limit, detailed)
     result: list[tuple[int, bool]] = []
-    selected = False
     try:
         # Verification does not reduce unseen rows. The total is the original list length.
         for start in range(0, max(1, stop), _MAX_ROWS):
@@ -258,8 +252,6 @@ def project_verify(cases: list[object], *, limit: int, detailed: bool, passed: b
                 frame: dict[str, object] = frame,
                 sent: list[tuple[int, bool, bool]] = sent,
             ) -> dict[str, object]:
-                nonlocal selected
-                selected = True
                 _check()
                 for ordinal, row in enumerate(cases[start:last], start=start):
                     is_case = isinstance(row, dict)
@@ -269,9 +261,6 @@ def project_verify(cases: list[object], *, limit: int, detailed: bool, passed: b
 
             deadline = time.monotonic() + _TIMEOUT
             reply = runtime_answer(_FEATURE, _COMMAND, build, output_limit=_MAX_REPLY, deadline=deadline)
-            if reply is None and not selected:
-                _check()
-                return None
             if reply is None or time.monotonic() >= deadline:
                 raise NativePrCommentProjectionError(_ERROR)
             if (

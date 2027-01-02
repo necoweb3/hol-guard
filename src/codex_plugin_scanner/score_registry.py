@@ -130,13 +130,6 @@ def _v4_total(dimensions: dict[str, dict[str, int | str]], blocked: bool, high_r
     return weighted_score, []
 
 
-def _legacy_score_dimensions(
-    rows: dict[str, dict[str, int | str]], blocked: bool, high_risk: bool
-) -> tuple[dict[str, dict[str, int | str]], int, list[str]]:
-    total, reasons = _v4_total(rows, blocked, high_risk)
-    return rows, total, reasons
-
-
 class NativeScoreDimensionsUnavailableError(ValueError):
     """A selected runtime did not produce a public score breakdown."""
 
@@ -154,10 +147,8 @@ def _score_dimensions(
     decision_facts: DecisionFacts,
     release: ReleaseFacts | None = None,
 ) -> tuple[dict[str, dict[str, int | str]], int, DecisionProjection]:
-    from .guard.mdm.runtime_request import RequestWithFeatures, runtime_answer
+    from .guard.mdm.runtime_request import runtime_answer
 
-    selected = False
-    selected_decision = False
     version = RELEASE_SCORE_VERSION if release is not None else SECURITY_SCORE_VERSION
     error = "native_scanner_score_dimensions_unavailable"
     if release is not None and (
@@ -180,14 +171,10 @@ def _score_dimensions(
     ):
         raise NativeScoreDimensionsUnavailableError(error)
 
-    def request(features: tuple[str, ...]) -> dict[str, object]:
-        nonlocal selected, selected_decision
-        selected = True
-        selected_decision = "native-scanner-score-decision-v1" in features and decision_facts["freshness"] in {
-            "fresh",
-            "stale",
-            "unknown",
-        }
+    if decision_facts["freshness"] not in {"fresh", "stale", "unknown"}:
+        raise NativeScoreDimensionsUnavailableError(error)
+
+    def request() -> dict[str, object]:
         return {
             "schema": "guard.scanner-score-dimensions.v1",
             "score_version": version,
@@ -201,7 +188,7 @@ def _score_dimensions(
             "critical": critical_findings > 0,
             "high": high_findings > 0,
             "policy_pass": policy_pass,
-            **({"decision": decision_facts} if selected_decision else {}),
+            "decision": decision_facts,
         }
 
     def expected_rows() -> dict[str, dict[str, int | str]]:
@@ -230,20 +217,16 @@ def _score_dimensions(
 
     try:
         reply = runtime_answer(
-            "native-scanner-score-dimensions-v1",
+            "native-scanner-score-decision-v1",
             "scanner-score-dimensions",
-            RequestWithFeatures(request),
+            request,
+            allow_bundled_helper=True,
+            reject_duplicate_reply_keys=True,
             output_limit=4096,
             deadline=time.monotonic() + 5.0,
         )
     except (OSError, ValueError, RuntimeError, TypeError):
         raise NativeScoreDimensionsUnavailableError(error) from None
-    if reply is None and not selected and release is None:
-        # The standalone scanner wheel and older peers still publish reports.
-        dimensions, total, reasons = _legacy_score_dimensions(
-            expected_rows(), critical_findings > 0 or not policy_pass, high_findings > 0
-        )
-        return dimensions, total, expected_decision(reasons)
     if (
         reply is None
         or set(reply)
@@ -253,7 +236,7 @@ def _score_dimensions(
             "scoreDimensions",
             "weightedScore",
             "reasonCodes",
-            *({"decision"} if selected_decision else set()),
+            "decision",
         }
         or reply["schema"] != "guard.scanner-score-dimensions.v1"
         or reply["scoreVersion"] != version
@@ -299,12 +282,10 @@ def _score_dimensions(
     if weighted != total or reasons != expected_reasons:
         raise NativeScoreDimensionsUnavailableError(error)
     decision = expected_decision(expected_reasons)
-    if selected_decision:
-        native_decision = reply["decision"]
-        if native_decision != decision:
-            raise NativeScoreDimensionsUnavailableError(error)
-        decision = cast(DecisionProjection, native_decision)
-    return validated, weighted, decision
+    native_decision = reply["decision"]
+    if native_decision != decision:
+        raise NativeScoreDimensionsUnavailableError(error)
+    return validated, weighted, cast(DecisionProjection, native_decision)
 
 
 def evaluate_security_score(

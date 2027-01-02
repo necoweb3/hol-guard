@@ -21,7 +21,9 @@ _FEATURE = "native-release-sbom-admission-v1"
 
 
 def _require_native() -> None:
-    if not runtime_offers(_FEATURE):
+    if not all(
+        runtime_offers(feature, allow_bundled_helper=True) for feature in (_FEATURE, "native-scanner-report-render-v1")
+    ):
         if os.environ.get("HOL_GUARD_NATIVE_REGRESSION") == "1":
             pytest.fail("matching release SBOM runtime required")
         pytest.skip("matching release SBOM runtime unavailable")
@@ -43,9 +45,28 @@ def test_cross_frame_component_selection_preserves_exact_release_bytes(
         "Foo_Bar==1.0.0\nnew-synthetic-package==1.2.3\n", encoding="utf-8"
     )
     monkeypatch.setattr(admission, "_FRAME_ROWS", 3)
+
+    # Historical selection is an independent test oracle, not a production fallback.
+    def historical(plugin_dir, servers):
+        found = plugin_release_sbom._locked_components(plugin_dir)
+        locked = {(row.ecosystem, row.name) for row in found}
+        found.extend(
+            row
+            for row in plugin_release_sbom.launcher_components(servers)
+            if row.version is not None or (row.ecosystem, row.name) not in locked
+        )
+        unique = {}
+        for row in found:
+            unique.setdefault(row.purl, row)
+        return sorted(unique.values(), key=lambda row: row.purl)
+
     with monkeypatch.context() as old:
-        old.setattr(admission, "runtime_answer", _absent)
+        old.setattr(plugin_release_sbom, "_release_components", historical)
         expected = _sbom(plugin)
+    with monkeypatch.context() as absent:
+        absent.setattr(admission, "runtime_answer", _absent)
+        with pytest.raises(admission.NativeReleaseSbomAdmissionError):
+            _sbom(plugin)
 
     original: Callable[..., dict[str, object] | None] = admission.runtime_answer
     deadlines: list[float] = []
@@ -76,11 +97,8 @@ def test_cross_frame_component_selection_preserves_exact_release_bytes(
 
         return original(feature, command, materialize, deadline=deadline, **kwargs)
 
-    def no_legacy(*_args: object) -> None:
-        pytest.fail("matching runtime must decide admission")
-
     monkeypatch.setattr(admission, "runtime_answer", checked)
-    monkeypatch.setattr(plugin_release_sbom, "_legacy_selection", no_legacy)
+    assert not hasattr(plugin_release_sbom, "_legacy_selection")
     actual = _sbom(plugin)
     assert actual == expected and actual is not None
     assert actual.summary.sha256 == hashlib.sha256(actual.document.encode()).hexdigest()
@@ -140,14 +158,28 @@ def test_later_native_refusal_preserves_both_release_outputs(
             raise RecursionError
         return None
 
-    def no_legacy(*_args: object) -> None:
-        pytest.fail("selected runtime failure must not fall back")
-
     monkeypatch.setattr(admission, "runtime_answer", answer)
-    monkeypatch.setattr(plugin_release_sbom, "_legacy_selection", no_legacy)
+    assert not hasattr(plugin_release_sbom, "_legacy_selection")
     assert plugin_release_runner.main(["evidence"]) == 2
     assert capsys.readouterr().err == "Could not build release SBOM: native_release_sbom_admission_unavailable\n"
     assert len(calls) == 2 and calls[0] == calls[1]
     assert sbom_path.read_bytes() == b"existing sbom"
     assert evidence_path.read_bytes() == b"existing evidence"
     assert not outputs.exists() or outputs.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize("flag", ["dev", "link"])
+def test_ignored_npm_entries_do_not_frame_unused_oversized_text(flag: str) -> None:
+    from codex_plugin_scanner import plugin_release_sbom as sbom
+
+    oversized = '"' * (9 * 1024 * 1024)
+    candidate = sbom._npm_fields("sample", {flag: True, "version": oversized, "integrity": oversized})
+    assert candidate["entry"] == {
+        "dev": flag == "dev",
+        "link": flag == "link",
+        "optional": False,
+        "devOptional": False,
+        "version": None,
+        "integrity": None,
+    }
+    assert len(json.dumps(candidate)) < 256

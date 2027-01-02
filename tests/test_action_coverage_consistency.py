@@ -7,11 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from codex_plugin_scanner.guard.mdm import runtime_request
 from jsonschema import Draft202012Validator
 
 from codex_plugin_scanner import guard_coverage_bridge as coverage
 from codex_plugin_scanner.action_runner import main
-from codex_plugin_scanner.guard.mdm import runtime_request
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "good-plugin"
 
@@ -42,9 +42,12 @@ def test_action_reuses_selected_coverage_result(
     monkeypatch.setenv("REPORT_TO_HOL", "false")
 
     result = SimpleNamespace(
-        ecosystems=("codex",), packages=(SimpleNamespace(ecosystem="codex", components=("skills",)),)
+        ecosystems=("codex",),
+        packages=(SimpleNamespace(ecosystem="codex", components=("skills",)),),
     )
-    monkeypatch.setattr(coverage, "_project_coverage", coverage._legacy_projection)
+    from tests import guard_coverage_historical_oracle as historical
+
+    monkeypatch.setattr(coverage, "_project_coverage", historical._legacy_projection)
     expected = coverage._build_guard_coverage_bridge_compat(result)
     assert expected is not None
     markdown = coverage.guard_coverage_markdown_lines(expected)
@@ -67,7 +70,12 @@ def test_action_reuses_selected_coverage_result(
     monkeypatch.setattr(runtime_request, "runtime_answer", alternating)
     assert main() == 0
     assert observed == [
-        {"schema": coverage._REPORT_SCHEMA, "harnesses": [{"harness": 1, "mask": 2}], "detected": 2, "hostless": False}
+        {
+            "schema": coverage._REPORT_SCHEMA,
+            "harnesses": [{"harness": 1, "mask": 2}],
+            "detected": 2,
+            "hostless": False,
+        }
     ]
     summary = summary_path.read_text()
     output = report_path.read_text()

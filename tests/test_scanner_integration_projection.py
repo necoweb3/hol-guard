@@ -16,6 +16,7 @@ from codex_plugin_scanner.cli import main
 from codex_plugin_scanner.guard.mdm.runtime_request import runtime_offers
 from codex_plugin_scanner.integrations.cisco_mcp_scanner import CiscoMcpScanSummary
 from codex_plugin_scanner.integrations.cisco_skill_scanner import CiscoIntegrationStatus, CiscoSkillScanSummary
+from tests import scanner_integration_historical_oracle as historical
 
 _MARKER = "synthetic-local-text"
 
@@ -127,15 +128,10 @@ def test_matching_native_projects_batched_and_single_rows(
 ) -> None:
     _require_runtime()
     label = "package-label"
-    with monkeypatch.context() as prior:
-        prior.setattr(projection, "runtime_answer", _none)
-        want_skill = projection.build_skill_integration_results(skill, label)
-        want_mcp = projection.build_mcp_integration_results(mcp, label)
+    want_skill = (historical._legacy_row(historical._Rows("skill", skill), label),)
+    want_mcp = (historical._legacy_row(historical._Rows("mcp", mcp), label),)
 
-    def no_compatibility(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("The matching runtime must project each integration row")
-
-    monkeypatch.setattr(projection, "_legacy_row", no_compatibility)
+    assert not hasattr(projection, "_legacy_row")
     actual = projection.build_integration_results(skill, mcp, label)
     assert actual == want_skill + want_mcp
     assert [list(row.metadata) for row in actual] == [list(row.metadata) for row in want_skill + want_mcp]
@@ -161,13 +157,12 @@ def test_public_cli_preserves_integration_rows_and_coverage(
         return json.loads(capsys.readouterr().out)
 
     with monkeypatch.context() as patch:
-        patch.setattr(projection, "runtime_answer", _none)
+        patch.setattr(
+            projection, "_project", lambda rows, label: tuple(historical._legacy_row(row, label) for row in rows)
+        )
         expected = scan()
 
-    def no_compatibility(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("Actual CLI should use native integration summaries")
-
-    monkeypatch.setattr(projection, "_legacy_row", no_compatibility)
+    assert not hasattr(projection, "_legacy_row")
     actual = scan()
     assert json.dumps(actual["summary"]["integrations"], indent=2) == json.dumps(
         expected["summary"]["integrations"], indent=2

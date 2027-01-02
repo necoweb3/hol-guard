@@ -19,6 +19,8 @@ from packaging.utils import canonicalize_name
 
 from .guard.mdm.runtime_request import runtime_answer
 from .models import DependencyDeclaration, ScanResult
+from .native_capability_projection import project_ordered_report
+from .native_report_render import NativeReportUnavailableError
 from .path_support import path_entry_exists, read_text_file_within_root
 
 _TOML = importlib.import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
@@ -173,23 +175,6 @@ def _manifest_facts(root: Path) -> tuple[tuple[set[_ManifestEntry], bool], ...]:
     return tuple(facts)
 
 
-def _compatibility_projection(
-    facts: tuple[tuple[set[_ManifestEntry], bool], ...],
-) -> tuple[tuple[DependencyDeclaration, ...], bool]:
-    scopes_by_dependency: dict[tuple[str, str], set[str]] = {}
-    for entries, _incomplete in facts:
-        for ecosystem, identity, scope in entries:
-            scopes_by_dependency.setdefault((ecosystem, identity), set()).add(scope)
-    declarations = [
-        DependencyDeclaration(ecosystem, tuple(sorted(scopes)))
-        for (ecosystem, _), scopes in scopes_by_dependency.items()
-    ]
-    return (
-        tuple(sorted(declarations)[:_MAX_DECLARATIONS]),
-        any(incomplete for _, incomplete in facts) or len(declarations) > _MAX_DECLARATIONS,
-    )
-
-
 def _request_frames(facts: tuple[tuple[set[_ManifestEntry], bool], ...], deadline: float) -> Iterator[str]:
     entries_count = sum(len(entries) for entries, _ in facts)
     if entries_count > _MAX_SCAN_TOKEN_ROWS:
@@ -308,14 +293,10 @@ def dependency_evidence(root: Path) -> tuple[tuple[DependencyDeclaration, ...], 
 
 def dependency_source_counts(result: ScanResult) -> dict[str, int] | None:
     """A mixed scan may include the same package in its root and child results."""
-    seen: dict[tuple[str | None, ...], tuple[str, ...]] = {}
+    identities: dict[tuple[str | None, ...], int] = {}
+    rows = []
     for scan in (result, *result.plugin_results):
         for package in scan.packages:
-            if package.dependencies_incomplete:
-                return None
-            kinds = package.dependency_sources or ()
-            if len(kinds) != sum(len(row.scopes) for row in package.dependencies):
-                return None
             key = (
                 package.ecosystem,
                 package.package_kind,
@@ -324,11 +305,25 @@ def dependency_source_counts(result: ScanResult) -> dict[str, int] | None:
                 package.marketplace_manifest_path,
                 package.marketplace_entry_name,
             )
-            if seen.setdefault(key, kinds) != kinds:
-                return None
-    sources = [kind for kinds in seen.values() for kind in kinds]
-    counts = {kind: sources.count(kind) for kind in ("local", "direct", "exact", "other")}
-    return counts if 0 < len(sources) == sum(counts.values()) <= 1023 else None
+            rows.append(
+                (
+                    identities.setdefault(key, len(identities)),
+                    package.dependencies_incomplete,
+                    sum(len(row.scopes) for row in package.dependencies),
+                    package.dependency_sources or (),
+                )
+            )
+    answer = project_ordered_report({"op": "dependency_source_counts_ordered", "rows": rows}, runtime_answer)
+    if answer is None:
+        return None
+    if (
+        not isinstance(answer, dict)
+        or set(answer) != {"local", "direct", "exact", "other"}
+        or any(type(value) is not int or value < 0 for value in answer.values())
+        or not 0 < sum(answer.values()) <= 1023
+    ):
+        raise NativeReportUnavailableError("invalid native dependency source counts")
+    return answer
 
 
 def _project_declarations(
@@ -336,20 +331,13 @@ def _project_declarations(
 ) -> tuple[tuple[DependencyDeclaration, ...], bool]:
     if not facts:
         return (), False
-    selected = False
     deadline = time.monotonic() + 5.0
     frames = _request_frames(facts, deadline)
 
     def prepare() -> str | None:
-        nonlocal selected
-        selected = True
         if _MAX_TOKEN_ROWS <= 0:
             return None
         return next(frames)
-
-    def mark_dispatched() -> None:
-        nonlocal selected
-        selected = True
 
     def project(request: Callable[[], str | None]) -> dict[str, object] | None:
         return runtime_answer(
@@ -358,13 +346,13 @@ def _project_declarations(
             request,
             output_limit=_MAX_REPLY_BYTES,
             deadline=deadline,
-            on_dispatch=mark_dispatched,
+            allow_bundled_helper=True,
+            reject_duplicate_reply_keys=True,
+            bounded_input=True,
         )
 
     try:
         reply = project(prepare)
-        if reply is None and not selected:
-            return _compatibility_projection(facts)
         declarations: list[DependencyDeclaration] = []
         incomplete = False
         while reply is not None:

@@ -1,0 +1,381 @@
+"""GitHub pull request reporting helpers for repo-side Guard workflows."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import cast
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.request import Request, urlopen
+
+from codex_plugin_scanner.evidence_lifetime import parse_timestamp
+from codex_plugin_scanner.github_request import (
+    REQUEST_TIMEOUT_SECONDS,
+    github_request_json,
+)
+from codex_plugin_scanner.markdown_support import escape_markdown_text
+from codex_plugin_scanner.models import (
+    SEVERITY_ORDER,
+    Finding,
+    ScanResult,
+    max_severity,
+)
+
+from codex_plugin_scanner.pr_comment_projection import ScanProjection
+
+
+def project_scan(*args, **kwargs):
+    return None
+
+
+def project_verify(*args, **kwargs):
+    return None
+
+
+from codex_plugin_scanner.universal_result import build_scan_decision_metadata
+from tests.pr_comment_historical_rendering import (
+    render_breakdown,
+    render_findings_section,
+    render_overview,
+)
+
+PR_COMMENT_MARKER = "<!-- hol-guard-pr-comment -->"
+VALID_PR_COMMENT_MODES = frozenset({"auto", "always", "off"})
+VALID_PR_COMMENT_STYLES = frozenset({"concise", "detailed"})
+HOL_PLUGINS_LISTING_URL = "https://hol.org/plugins/connect"
+HOL_PLUGINS_SCAN_LIMITS_URL = "https://hol.org/plugins/trust-score/scan-limits"
+
+
+@dataclass(frozen=True, slots=True)
+class GitHubPrCommentConfig:
+    mode: str
+    style: str
+    max_findings: int
+
+
+@dataclass(frozen=True, slots=True)
+class GitHubPrCommentResult:
+    status: str
+    comment_id: str = ""
+    comment_url: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ScanQualitySignals:
+    """Quality context shown beside the scan verdict without changing its gate."""
+
+    score_delta: int
+    check_coverage_percent: int
+    points_covered: int
+    points_available: int
+    confidence: str
+    freshness: str
+    evidence_age: str
+    first_remediation: str | None
+
+
+def build_scan_quality_signals(
+    result: ScanResult,
+    *,
+    raw_score: int | None = None,
+    effective_score: int | None = None,
+    source_revision: str | None = None,
+    now: datetime | None = None,
+    _projection: ScanProjection | None = None,
+) -> ScanQualitySignals:
+    """Derive display-only scan context from the shared universal result metadata."""
+
+    resolved_effective_score = result.score if effective_score is None else effective_score
+    resolved_raw_score = resolved_effective_score if raw_score is None else raw_score
+    metadata = build_scan_decision_metadata(
+        result,
+        profile="default",
+        policy_pass=True,
+        verify_pass=True,
+        raw_score=resolved_raw_score,
+        effective_score=resolved_effective_score,
+        source_revision=source_revision,
+        now=now,
+    )
+    coverage = metadata.coverage
+    decision = metadata.decision
+    collected_at = parse_timestamp(result.timestamp)
+    current_time = now or datetime.now(timezone.utc)
+    if _projection is None:
+        evidence_age = _format_evidence_age(collected_at, current_time)
+        first_remediation = next(
+            (finding.remediation for finding in _sorted_findings(result.findings) if finding.remediation),
+            None,
+        )
+    else:
+        evidence_age = _projection.age
+        first_remediation = (
+            None
+            if _projection.first_remediation is None
+            else result.findings[_projection.first_remediation].remediation
+        )
+    return ScanQualitySignals(
+        score_delta=resolved_effective_score - resolved_raw_score,
+        check_coverage_percent=int(coverage["checkCoveragePercent"]),
+        points_covered=int(coverage["pointsCovered"]),
+        points_available=int(coverage["pointsAvailable"]),
+        confidence=str(decision["confidence"]),
+        freshness=str(decision["freshness"]),
+        evidence_age=evidence_age,
+        first_remediation=first_remediation,
+    )
+
+
+def _format_evidence_age(collected_at: datetime | None, now: datetime) -> str:
+    if collected_at is None:
+        return "unknown"
+    age_seconds = max(0, int((now - collected_at).total_seconds()))
+    if age_seconds < 60:
+        return "0m"
+    if age_seconds < 3600:
+        return f"{age_seconds // 60}m"
+    if age_seconds < 86400:
+        return f"{age_seconds // 3600}h"
+    return f"{age_seconds // 86400}d"
+
+
+def _sorted_findings(findings: tuple[Finding, ...]) -> list[Finding]:
+    return sorted(
+        findings,
+        key=lambda finding: (
+            -SEVERITY_ORDER[finding.severity],
+            finding.rule_id,
+            finding.file_path or "",
+            finding.line_number or 0,
+        ),
+    )
+
+
+def resolve_pr_comment_config(
+    *,
+    default_mode: str,
+    default_style: str,
+    default_max_findings: int,
+    configured_mode: str | None,
+    configured_style: str | None,
+    configured_max_findings: int | None,
+) -> GitHubPrCommentConfig:
+    mode = default_mode if default_mode in VALID_PR_COMMENT_MODES else "auto"
+    if default_mode == "auto" and configured_mode in VALID_PR_COMMENT_MODES:
+        mode = configured_mode
+    style = default_style if default_style in VALID_PR_COMMENT_STYLES else "concise"
+    if default_style == "concise" and configured_style in VALID_PR_COMMENT_STYLES:
+        style = configured_style
+    max_findings = default_max_findings if default_max_findings > 0 else 5
+    if default_max_findings == 5 and configured_max_findings is not None and configured_max_findings > 0:
+        max_findings = configured_max_findings
+    return GitHubPrCommentConfig(mode=mode, style=style, max_findings=max_findings)
+
+
+def load_pull_request_number(event_path: str) -> int | None:
+    try:
+        payload = json.loads(Path(event_path).read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    pull_request = payload.get("pull_request")
+    if isinstance(pull_request, dict):
+        number = pull_request.get("number")
+        if isinstance(number, int):
+            return number
+    issue = payload.get("issue")
+    if isinstance(issue, dict) and isinstance(issue.get("pull_request"), dict):
+        number = issue.get("number")
+        if isinstance(number, int):
+            return number
+    return None
+
+
+def should_manage_pr_comment(
+    *,
+    mode: str,
+    event_name: str,
+    pull_request_number: int | None,
+) -> bool:
+    if mode == "off":
+        return False
+    if pull_request_number is None:
+        return False
+    if mode == "always":
+        return True
+    return event_name in {"pull_request", "pull_request_target"}
+
+
+def build_scan_pr_comment_body(
+    *,
+    result: ScanResult,
+    profile: str,
+    policy_pass: bool,
+    style: str,
+    max_findings_to_render: int,
+    listing_hint_repository: str = "",
+    release_line: str | None = None,
+    requirements: tuple[str, ...] = (),
+    minimum_score: int = 0,
+    raw_score: int | None = None,
+    effective_score: int | None = None,
+    source_revision: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    scan_now = now or datetime.now(timezone.utc)
+    collected = parse_timestamp(result.timestamp)
+    age = None if collected is None else int((scan_now - collected).total_seconds())
+    ordered = tuple(_sorted_findings(result.findings))
+    limit = max(0, min(max_findings_to_render, 20))
+    projection = project_scan(
+        ordered,
+        limit=limit,
+        detailed=True,
+        passed=policy_pass and not requirements,
+        age=age,
+    )
+    if projection is None:
+        severity = max_severity(result.findings)
+        severity_label = severity.value if severity is not None else "none"
+        passed = policy_pass and not requirements
+        selected = ordered[:limit]
+        first_fix = next((finding for finding in ordered if finding.remediation), None)
+    else:
+        severity_label = ("none", "info", "low", "medium", "high", "critical")[projection.severity]
+        passed = projection.passed
+        selected = tuple(ordered[index] for index, _ in projection.rows)
+        first_fix = ordered[projection.first_remediation] if projection.first_remediation is not None else None
+    quality = build_scan_quality_signals(
+        replace(result, findings=ordered),
+        raw_score=raw_score,
+        effective_score=effective_score,
+        source_revision=source_revision,
+        now=scan_now,
+        _projection=projection,
+    )
+    lines = [
+        PR_COMMENT_MARKER,
+        *render_overview(
+            result,
+            passed=passed,
+            requirements=requirements,
+            minimum_score=minimum_score,
+            severity=severity_label,
+            coverage=quality.check_coverage_percent,
+            first=first_fix or (selected[0] if selected else None),
+        ),
+        *(["", release_line] if release_line else []),
+        *render_findings_section(selected, len(ordered), detailed=style == "detailed"),
+        "",
+        *render_breakdown(result),
+        *([f"- Adjustment to raw score: `{quality.score_delta:+d}` points"] if quality.score_delta else []),
+        f"- Policy profile: `{escape_markdown_text(profile)}`",
+        f"- Confidence: `{quality.confidence}`",
+        f"- Evidence freshness: `{quality.freshness}` · Age at scan: `{quality.evidence_age}`",
+    ]
+    if result.scope == "repository" and (result.plugin_results or result.skipped_targets):
+        lines.append(f"- Local plugins: {len(result.plugin_results)} · Skipped entries: {len(result.skipped_targets)}")
+    lines.extend(["", "</details>"])
+    if listing_hint_repository:
+        lines.extend(_render_listing_hint(listing_hint_repository))
+    return "\n".join(lines)
+
+
+def _render_listing_hint(repository: str) -> list[str]:
+    attribution = {"utm_source": "hol_marketplace", "utm_medium": "plugins_pr_comment"}
+    query = urlencode({"repo": repository, **attribution})
+    limits_query = urlencode({**attribution, "utm_content": "scan_limits"})
+    return [
+        "",
+        f"[View listing and advisories]({HOL_PLUGINS_LISTING_URL}?{query}) · "
+        f"[What the scan can and cannot detect]({HOL_PLUGINS_SCAN_LIMITS_URL}?{limits_query})",
+    ]
+
+
+def build_verify_pr_comment_body(
+    *,
+    verification_payload: dict[str, object],
+    style: str,
+    max_findings_to_render: int,
+    listing_hint_repository: str = "",
+) -> str:
+    verify_pass = bool(verification_payload.get("verify_pass"))
+    cases = verification_payload.get("cases", [])
+    case_items = cast(list[object], cases) if isinstance(cases, list) else []
+    projection = project_verify(
+        case_items,
+        limit=max_findings_to_render,
+        detailed=style == "detailed",
+        passed=verify_pass,
+    )
+    check_count = len(case_items)
+    if projection is not None:
+        verify_pass = projection.passed
+        check_count = projection.total
+    status = "pass" if verify_pass else "blocked"
+    lines = [
+        PR_COMMENT_MARKER,
+        "## Guard verification",
+        "",
+        f"- Verdict: `{status}`",
+        f"- Checks: `{check_count}`",
+    ]
+    if style == "detailed":
+        if projection is None:
+            selected = [
+                (case, bool(case.get("passed")))
+                for case in case_items[:max_findings_to_render]
+                if isinstance(case, dict)
+            ]
+        else:
+            selected = [(cast(dict[str, object], case_items[ordinal]), passed) for ordinal, passed in projection.rows]
+        for case, passed in selected:
+            component = str(case.get("component") or "unknown")
+            name = str(case.get("name") or "unnamed")
+            message = str(case.get("message") or "")
+            icon = "✅" if passed else "⚠️"
+            lines.append(
+                f"- {icon} `{escape_markdown_text(component)}` {escape_markdown_text(name)}: "
+                f"{escape_markdown_text(message)}"
+            )
+    if listing_hint_repository:
+        lines.extend(_render_listing_hint(listing_hint_repository))
+    return "\n".join(lines)
+
+
+def upsert_pr_comment(
+    *,
+    repository: str,
+    pull_request_number: int,
+    token: str,
+    api_base_url: str,
+    body: str,
+) -> GitHubPrCommentResult:
+    comments_url = _repo_comments_url(
+        api_base_url=api_base_url,
+        repository=repository,
+        pull_request_number=pull_request_number,
+    )
+    comments = _list_pr_comments(comments_url, token)
+    existing_comment = _find_existing_pr_comment(comments)
+    if existing_comment is None:
+        created_comment = _request_json("POST", comments_url, token, {"body": body})
+        return _parse_comment_result(created_comment, status="created")
+    comment_id = existing_comment.get("id")
+    existing_body = existing_comment.get("body")
+    if isinstance(existing_body, str) and existing_body == body and isinstance(comment_id, int):
+        return _parse_comment_result(existing_comment, status="unchanged")
+    if not isinstance(comment_id, int):
+        raise RuntimeError("GitHub comment response is missing an id.")
+    updated_comment = _request_json(
+        "PATCH",
+        _repo_comment_url(api_base_url=api_base_url, repository=repository, comment_id=comment_id),
+        token,
+        {"body": body},
+    )
+    return _parse_comment_result(updated_comment, status="updated")

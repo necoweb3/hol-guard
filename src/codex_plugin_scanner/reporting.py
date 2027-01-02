@@ -4,33 +4,29 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import asdict
 from datetime import datetime
 
 from .contributor_review import build_contributor_review, contributor_review_lines
 from .dependency_declarations import dependency_source_counts
+from .guard.mdm.runtime_request import runtime_answer
 from .guard_coverage_bridge import (
     COVERAGE_UNSET,
     CoverageInput,
     resolve_coverage_presentation,
 )
 from .host_formats import host_format_lines
-from .markdown_support import escape_markdown_text
-from .models import GRADE_LABELS, SEVERITY_ORDER, Finding, ScanResult, Severity
+from .models import GRADE_LABELS, Finding, ScanResult, Severity
 from .models import should_fail_for_severity as should_fail_for_severity
+from .native_capability_projection import _encode, decode_report_tree, project_ordered_report, project_report
+from .native_report_render import NativeReportUnavailableError, project
 from .release_diff import build_release_diff
-from .report_finding_projection import (
-    _RERUN_GUIDANCE,
-    _finding_explanation,
-    _finding_payload,
-    _finding_summary,
-    _sorted_findings,
-)
 from .report_finding_projection import (
     serialize_scan_trust as serialize_scan_trust,
 )
 from .rules import get_rule_docs_url
 from .rules.native_guidance import project_guidance
-from .sarif_projection import project_sarif
+from .sarif_projection import NativeSarifProjectionError, project_sarif
 from .universal_result import build_universal_result
 from .verification import VerificationResult, build_verification_payload
 from .version import __version__
@@ -58,148 +54,117 @@ def build_json_payload(
 ) -> dict[str, object]:
     """Convert a scan result into a JSON-serializable payload."""
 
-    # Baseline-only internal comparison does not render public explanations.
-    guidance = None
-    if _project_public_guidance:
-        guidance = project_guidance(
-            finding.rule_id
-            for finding in (
-                *result.findings,
-                *(f for category in result.categories for check in category.checks for f in check.findings),
-            )
-        )
+    findings = (
+        *result.findings,
+        *(f for category in result.categories for check in category.checks for f in check.findings),
+    )
+    guidance = _guide_facts(findings) if _project_public_guidance else {}
     resolved_verify_pass = (
         verification.verify_pass if verification is not None and verify_pass is None else verify_pass is not False
     )
-    payload: dict[str, object] = {
-        "schema_version": "scan-result.v1",
-        "contributorReview": build_contributor_review(result),
-        "tool_version": __version__,
-        "profile": profile,
-        "policy_pass": policy_pass,
-        "verify_pass": resolved_verify_pass,
-        "scope": result.scope,
+    verification_payload = build_verification_payload(verification) if verification is not None else None
+    universal = build_universal_result(
+        result,
+        profile=profile,
+        policy_pass=policy_pass,
+        verify_pass=resolved_verify_pass,
+        raw_score=result.score if raw_score is None else raw_score,
+        effective_score=result.score if effective_score is None else effective_score,
+        security_result=security_result,
+        source_revision=source_revision,
+        release_version=release_version,
+        package_digest=package_digest,
+        verification=verification_payload,
+        previous_capability_snapshot=previous_capability_snapshot,
+        now=now,
+        evidence_max_age_hours=evidence_max_age_hours,
+    )
+    guard_coverage = resolve_coverage_presentation(result, coverage_presentation)
+    projected = project_ordered_report(
+        {
+            "op": "report_json_ordered",
+            "has_release_baseline": release_baseline is not None,
+            "result": _report_facts(result),
+            "guidance": guidance,
+            "profile": profile,
+            "policy_pass": policy_pass,
+            "verify_pass": resolved_verify_pass,
+            "raw_score": raw_score,
+            "effective_score": effective_score,
+            "contributor_review": build_contributor_review(result),
+            "tool_version": __version__,
+            "grade_label": GRADE_LABELS.get(result.grade, "Unknown"),
+            "universal": universal,
+            "verification": verification_payload,
+            "verification_payload": verification_payload,
+            "guard_coverage": guard_coverage.bridge if guard_coverage is not None else None,
+        },
+        runtime_answer,
+    )
+    if not isinstance(projected, dict) or projected.get("schema_version") != "scan-result.v1":
+        raise NativeReportUnavailableError("native_scanner_report_render_unavailable")
+    if release_baseline is not None:
+        # The native ordered renderer reserves the historical slot before repository
+        # fields and guard coverage. Updating it must never append a new key.
+        if "releaseDiff" not in projected or projected["releaseDiff"] is not None:
+            raise NativeReportUnavailableError("native_scanner_report_release_slot_unavailable")
+        projected["releaseDiff"] = build_release_diff(projected, release_baseline)
+    return projected
+
+
+def _summary_facts(result: ScanResult) -> dict[str, object]:
+    return {
+        "plugin_name": result.plugin_name,
+        "plugin_dir": result.plugin_dir,
         "score": result.score,
-        "raw_score": result.score if raw_score is None else raw_score,
-        "effective_score": result.score if effective_score is None else effective_score,
         "grade": result.grade,
+        "timestamp": result.timestamp,
+        "severity_counts": result.severity_counts,
+        "trust_report": asdict(result.trust_report) if result.trust_report is not None else None,
+        "integrations": [asdict(i) for i in result.integrations],
+    }
+
+
+def _report_facts(result: ScanResult) -> dict[str, object]:
+    """Capture only fields already used by the public report."""
+    return {
+        **_summary_facts(result),
+        "scope": result.scope,
         "ecosystems": list(result.ecosystems),
         "packages": [
             {
                 "ecosystem": package.ecosystem,
-                "packageKind": package.package_kind,
-                "rootPath": package.root_path,
-                "manifestPath": package.manifest_path,
+                "package_kind": package.package_kind,
+                "root_path": package.root_path,
+                "manifest_path": package.manifest_path,
                 "name": package.name,
                 "version": package.version,
-                **({"hostFormat": package.host_format} if package.host_format else {}),
+                "host_format": package.host_format,
             }
             for package in result.packages
         ],
-        "summary": {
-            "gradeLabel": GRADE_LABELS.get(result.grade, "Unknown"),
-            "findings": result.severity_counts,
-            "integrations": [
-                {
-                    "name": integration.name,
-                    "status": integration.status,
-                    "message": integration.message,
-                    "findingsCount": integration.findings_count,
-                    "metadata": integration.metadata,
-                }
-                for integration in result.integrations
-            ],
-        },
-        "trust": serialize_scan_trust(result),
         "categories": [
             {
                 "name": category.name,
-                "score": sum(check.points for check in category.checks),
-                "max": sum(check.max_points for check in category.checks),
                 "checks": [
                     {
                         "name": check.name,
                         "passed": check.passed,
                         "points": check.points,
-                        "maxPoints": check.max_points,
+                        "max_points": check.max_points,
                         "message": check.message,
-                        "findings": [
-                            _finding_payload(finding, surface=result.scope, include_category=False, guidance=guidance)
-                            for finding in check.findings
-                        ],
+                        "findings": [_fact(f) for f in check.findings],
                     }
                     for check in category.checks
                 ],
             }
             for category in result.categories
         ],
-        "findings": [
-            _finding_payload(finding, surface=result.scope, include_category=True, guidance=guidance)
-            for finding in _sorted_findings(result.findings)
-        ],
-        "timestamp": result.timestamp,
-        "pluginDir": result.plugin_dir,
-        "universal": build_universal_result(
-            result,
-            profile=profile,
-            policy_pass=policy_pass,
-            verify_pass=resolved_verify_pass,
-            raw_score=result.score if raw_score is None else raw_score,
-            effective_score=result.score if effective_score is None else effective_score,
-            security_result=security_result,
-            source_revision=source_revision,
-            release_version=release_version,
-            package_digest=package_digest,
-            verification=build_verification_payload(verification) if verification is not None else None,
-            previous_capability_snapshot=previous_capability_snapshot,
-            now=now,
-            evidence_max_age_hours=evidence_max_age_hours,
-        ),
+        "findings": [_fact(f) for f in result.findings],
+        "marketplace_file": result.marketplace_file,
+        "plugin_results": [_summary_facts(p) for p in result.plugin_results],
+        "skipped_targets": [asdict(s) for s in result.skipped_targets],
     }
-    if verification is not None:
-        payload["verification"] = build_verification_payload(verification)
-    if release_baseline is not None:
-        payload["releaseDiff"] = build_release_diff(payload, release_baseline)
-    if result.scope == "repository":
-        payload["repository"] = {
-            "marketplaceFile": result.marketplace_file,
-            "localPluginCount": len(result.plugin_results),
-        }
-        payload["plugins"] = [
-            {
-                "name": plugin.plugin_name or plugin.plugin_dir.rsplit("/", 1)[-1],
-                "pluginDir": plugin.plugin_dir,
-                "score": plugin.score,
-                "grade": plugin.grade,
-                "trust": serialize_scan_trust(plugin),
-                "summary": {
-                    "findings": plugin.severity_counts,
-                    "integrations": [
-                        {
-                            "name": integration.name,
-                            "status": integration.status,
-                            "message": integration.message,
-                            "findingsCount": integration.findings_count,
-                            "metadata": integration.metadata,
-                        }
-                        for integration in plugin.integrations
-                    ],
-                },
-            }
-            for plugin in result.plugin_results
-        ]
-        payload["skippedTargets"] = [
-            {
-                "name": skipped.name,
-                "reason": skipped.reason,
-                "sourcePath": skipped.source_path,
-            }
-            for skipped in result.skipped_targets
-        ]
-    guard_coverage = resolve_coverage_presentation(result, coverage_presentation)
-    if guard_coverage is not None:
-        payload["guardCoverage"] = guard_coverage.bridge
-    return payload
 
 
 def format_json(
@@ -242,225 +207,86 @@ def format_json(
     )
 
 
+def _guide_facts(findings: tuple[Finding, ...]) -> dict[str, object]:
+    return {rule: dict(guide._asdict()) for rule, guide in project_guidance(f.rule_id for f in findings).items()}
+
+
+def _fact(finding: Finding) -> dict[str, object]:
+    return {**asdict(finding), "docs": get_rule_docs_url(finding.rule_id)}
+
+
 def format_markdown(result: ScanResult, *, coverage_presentation: CoverageInput = COVERAGE_UNSET) -> str:
-    """Render a scan result as a markdown report."""
-
-    lines = [
-        "# Plugin Scanner Report",
-        "",
-        f"- {'Repository' if result.scope == 'repository' else 'Plugin'}: `{escape_markdown_text(result.plugin_dir)}`",
-        f"- Score: **{result.score}/100**",
-        f"- Grade: **{result.grade} - {GRADE_LABELS.get(result.grade, 'Unknown')}**",
-        f"- Trust: **{result.trust_report.total if result.trust_report else 0.0}/100**",
-        f"- Ecosystems: **{escape_markdown_text(', '.join(result.ecosystems) if result.ecosystems else 'unknown')}**",
-        "",
-        "## Findings Summary",
-        "",
-    ]
-    for severity in Severity:
-        lines.append(f"- {severity.value.title()}: {result.severity_counts.get(severity.value, 0)}")
-
-    lines += host_format_lines([(p.ecosystem, p.host_format) for p in result.packages if p.host_format])
-    sources = dependency_source_counts(result)
-    if sources:
-        lines += [
-            "",
-            "## Dependency declarations",
-            "",
-            f"Direct references {sources['direct']} · Local references {sources['local']} · "
-            f"Exact versions {sources['exact']} · Other requirements {sources['other']}",
-            "",
-            "Counts cover scopes in package.json and pyproject.toml. Check lockfiles for resolved versions.",
+    """Render a scan result as Markdown using the native report renderer."""
+    coverage = resolve_coverage_presentation(result, coverage_presentation)
+    guide = _guide_facts(result.findings)
+    body: dict[str, object] = {
+        "op": "markdown",
+        "scope": result.scope,
+        "plugin_dir": result.plugin_dir,
+        "score": result.score,
+        "grade": result.grade,
+        "grade_label": GRADE_LABELS.get(result.grade, "Unknown"),
+        "trust_total": str(result.trust_report.total if result.trust_report else 0.0),
+        "ecosystems": list(result.ecosystems),
+        "severity_counts": [
+            [severity.value.title(), result.severity_counts.get(severity.value, 0)] for severity in Severity
+        ],
+        "host_lines": host_format_lines([(p.ecosystem, p.host_format) for p in result.packages if p.host_format]),
+        "dependency_sources": dependency_source_counts(result),
+        "plugins": [
+            {
+                "name": p.plugin_name,
+                "dir": p.plugin_dir,
+                "score": p.score,
+                "grade": p.grade,
+                "trust_total": str(p.trust_report.total if p.trust_report else 0.0),
+            }
+            for p in result.plugin_results
+        ],
+        "skipped": [asdict(s) for s in result.skipped_targets],
+        "categories": [asdict(c) for c in result.categories],
+        "findings": [_fact(f) for f in result.findings],
+        "guidance": guide,
+        "trust_domains": [
+            {
+                "label": d.label,
+                "spec_id": d.spec_id,
+                "score": str(d.score),
+                "adapters": [{"label": a.label, "score": str(a.score), "weight": str(a.weight)} for a in d.adapters],
+            }
+            for d in result.trust_report.domains
         ]
-        if sources["direct"]:
-            lines.append("Review direct URLs and Git sources before installing. Check the expected digest or commit.")
-
-    if result.scope == "repository":
-        lines += ["", "## Local Plugins", ""]
-        for plugin in result.plugin_results:
-            trust_total = plugin.trust_report.total if plugin.trust_report else 0.0
-            lines.append(
-                f"- **{escape_markdown_text(plugin.plugin_name or plugin.plugin_dir)}**: "
-                f"{plugin.score}/100 ({plugin.grade}), trust {trust_total}/100"
-            )
-        if result.skipped_targets:
-            lines += ["", "## Skipped Marketplace Entries", ""]
-            for skipped in result.skipped_targets:
-                source_path = f" (`{escape_markdown_text(skipped.source_path)}`)" if skipped.source_path else ""
-                lines.append(
-                    f"- **{escape_markdown_text(skipped.name)}**{source_path}: {escape_markdown_text(skipped.reason)}"
-                )
-
-    lines += ["", "## Categories", ""]
-    for category in result.categories:
-        category_score = sum(check.points for check in category.checks)
-        category_max = sum(check.max_points for check in category.checks)
-        lines.append(f"- **{escape_markdown_text(category.name)}**: {category_score}/{category_max}")
-
-    top_findings = _sorted_findings(result.findings)[:10]
-    guidance = project_guidance(finding.rule_id for finding in top_findings)
-    lines += ["", "## Top Findings", ""]
-    if not top_findings:
-        lines.append("- No findings detected.")
-    else:
-        for finding in top_findings:
-            location = finding.file_path
-            if location and finding.line_number and finding.line_number > 0:
-                location = f"{location}:{finding.line_number}"
-            path = f" (`{escape_markdown_text(location)}`)" if location else ""
-            lines.append(f"- **{finding.severity.value.upper()}** {escape_markdown_text(finding.title)}{path}")
-            lines.append(f"  - {escape_markdown_text(_finding_summary(finding))}")
-            if finding.remediation:
-                lines.append(f"  - Remediation: {escape_markdown_text(finding.remediation)}")
-            explanation = _finding_explanation(finding, surface=result.scope, guidance=guidance)
-            lines.append(f"  - Safe example: {escape_markdown_text(str(explanation['safeExample']))}")
-            lines.append(f"  - Avoid: {escape_markdown_text(str(explanation['dangerousExample']))}")
-            lines.append(f"  - Rule: `{escape_markdown_text(str(explanation['stableId']))}`")
-            lines.append(f"  - Confidence: `{escape_markdown_text(str(explanation['confidence']))}`")
-            lines.append(f"  - [Rule guidance]({explanation['docsUrl']})")
-        lines += ["", _RERUN_GUIDANCE]
-
-    if result.trust_report and result.trust_report.domains:
-        lines += ["", "## Trust Provenance", ""]
-        for domain in result.trust_report.domains:
-            lines.append(
-                f"- **{escape_markdown_text(domain.label)}** ({escape_markdown_text(domain.spec_id)}): "
-                f"{domain.score}/100"
-            )
-            for adapter in domain.adapters:
-                lines.append(
-                    f"  - {escape_markdown_text(adapter.label)}: {adapter.score}/100 (weight {adapter.weight})"
-                )
-
-    lines += ["", "## Integration Status", ""]
-    for integration in result.integrations:
-        lines.append(
-            f"- **{escape_markdown_text(integration.name)}**: `{escape_markdown_text(integration.status)}` - "
-            f"{escape_markdown_text(integration.message)}"
-        )
-
-    guard_coverage = resolve_coverage_presentation(result, coverage_presentation)
-    if guard_coverage is not None:
-        lines += ["", *guard_coverage.markdown]
-
-    lines.extend(contributor_review_lines(result.findings))
-    return "\n".join(lines)
-
-
-def _legacy_sarif_rows(
-    findings: tuple[Finding, ...],
-) -> tuple[list[tuple[int, int, int, int]], set[int]]:
-    orders = sorted(
-        range(len(findings)),
-        key=lambda i: SEVERITY_ORDER[findings[i].severity],
-        reverse=True,
-    )
-    rows = []
-    rules = set()
-    seen = set()
-    for ordinal in orders:
-        finding = findings[ordinal]
-        rank = SEVERITY_ORDER[finding.severity]
-        level = 2 if rank >= SEVERITY_ORDER[Severity.HIGH] else int(rank >= SEVERITY_ORDER[Severity.MEDIUM])
-        location = 1 + int(bool(finding.line_number)) if finding.file_path else 0
-        rows.append((ordinal, level, int(finding.source.startswith("cisco-")), location))
-        if finding.rule_id not in seen:
-            seen.add(finding.rule_id)
-            rules.add(ordinal)
-    return rows, rules
+        if result.trust_report
+        else [],
+        "integrations": [asdict(i) for i in result.integrations],
+        "coverage": coverage.markdown if coverage is not None else None,
+        "contributor_review": contributor_review_lines(result.findings),
+    }
+    rendered = project_report(body, runtime_answer)
+    if not isinstance(rendered, str):
+        raise NativeReportUnavailableError("native_scanner_report_render_unavailable")
+    return rendered
 
 
 def format_sarif(result: ScanResult) -> str:
-    """Render a scan result as SARIF 2.1.0 JSON."""
-
-    projection = project_sarif(result.findings)
-    rows = _legacy_sarif_rows(result.findings) if projection is None else projection
-    ordered, rule_ordinals = rows
-    rules_with_gaps = {finding.rule_id for finding in result.findings if finding.review_gap is not None}
-    guidance = project_guidance(finding.rule_id for finding in result.findings)
-    rules = []
-    for ordinal, _, precision, _ in ordered:
-        if ordinal not in rule_ordinals:
-            continue
-        finding = result.findings[ordinal]
-        has_gap = finding.rule_id in rules_with_gaps
-        review_title = (
-            "Review credential handling"
-            if finding.rule_id == "CISCO-MCP-CREDENTIAL-HARVESTING"
-            else "Review child process arguments"
-        )
-        confidence = "low" if has_gap else ("high", "medium")[precision]
-        docs_url = guidance[finding.rule_id].docs if finding.rule_id in guidance else get_rule_docs_url(finding.rule_id)
-        generic_help = "See each result for the review reason and next step."
-        help_lines = [generic_help if has_gap else finding.remediation or "Review and remediate this finding."]
-        explanation = _finding_explanation(finding, surface=result.scope, guidance=guidance)
-        help_lines.extend((f"Safe example: {explanation['safeExample']}", f"Avoid: {explanation['dangerousExample']}"))
-        help_lines.append(_RERUN_GUIDANCE)
-        rules.append(
-            {
-                "id": finding.rule_id,
-                "name": finding.rule_id if has_gap else finding.title,
-                "shortDescription": {"text": review_title if has_gap else finding.title},
-                "fullDescription": {"text": generic_help if has_gap else finding.description},
-                "helpUri": docs_url,
-                "help": {"text": "\n\n".join(help_lines)},
-                "properties": {
-                    "tags": [finding.category, finding.source],
-                    "precision": confidence,
-                    "problem.severity": finding.severity.value,
-                    "docsUrl": docs_url,
-                    "confidence": confidence,
-                },
-            }
-        )
-    results = []
-    for ordinal, level, precision, location_kind in ordered:
-        finding = result.findings[ordinal]
-        confidence = "low" if finding.review_gap is not None else ("high", "medium")[precision]
-        docs_url = guidance[finding.rule_id].docs if finding.rule_id in guidance else get_rule_docs_url(finding.rule_id)
-        summary = _finding_summary(finding)
-        if finding.review_gap is not None and finding.remediation:
-            summary = f"{summary} {finding.remediation}"
-
-        result_entry: dict[str, object] = {
-            "ruleId": finding.rule_id,
-            "level": ("note", "warning", "error")[level],
-            "message": {"text": summary},
-            "properties": {
-                "severity": finding.severity.value,
-                "category": finding.category,
-                "source": finding.source,
-                "surface": result.scope,
-                "docsUrl": docs_url,
-                "confidence": confidence,
-                **({"reviewGap": finding.review_gap.value} if finding.review_gap is not None else {}),
-            },
-        }
-        if location_kind:
-            physical_location: dict[str, object] = {
-                "artifactLocation": {"uri": finding.file_path},
-            }
-            if location_kind == 2:
-                physical_location["region"] = {"startLine": finding.line_number}
-            location: dict[str, object] = {"physicalLocation": physical_location}
-            result_entry["locations"] = [location]
-        results.append(result_entry)
-
-    payload: dict[str, object] = {
-        "version": "2.1.0",
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": "plugin-scanner",
-                        "informationUri": "https://github.com/hashgraph-online/hol-guard",
-                        "version": __version__,
-                        "rules": rules,
-                    }
-                },
-                "results": results,
-            }
-        ],
+    """Render complete native SARIF while preserving historical JSON order."""
+    ordered, winners = project_sarif(result.findings)
+    body: dict[str, object] = {
+        "op": "sarif_report",
+        "scope": result.scope,
+        "tool_version": __version__,
+        "findings": [_fact(f) for f in result.findings],
+        "guidance": _guide_facts(result.findings),
+        "ordered": ordered,
+        "winners": sorted(winners),
     }
-    return json.dumps(payload, indent=2)
+    try:
+        encoded = _encode(body)
+        if not isinstance(encoded, dict):
+            raise NativeReportUnavailableError("invalid native SARIF request")
+        rendered = project(encoded, runtime_answer)
+        if not isinstance(rendered, str):
+            raise NativeReportUnavailableError("native_scanner_report_render_unavailable")
+        return json.dumps(decode_report_tree(json.loads(rendered)), indent=2)
+    except (NativeReportUnavailableError, ValueError, TypeError) as error:
+        raise NativeSarifProjectionError("Native SARIF projection unavailable; no SARIF report was written.") from error

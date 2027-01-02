@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-
-from codex_plugin_scanner import action_runner, scanner_analyzer_availability, universal_result
 from codex_plugin_scanner.cli import main
 from codex_plugin_scanner.guard.mdm.runtime_request import runtime_offers
 from codex_plugin_scanner.models import IntegrationResult, ScanResult
+
+from codex_plugin_scanner import action_runner, scanner_analyzer_availability, universal_result
+from tests import scanner_analyzer_historical_oracle as historical
 
 _FEATURE = "native-scanner-analyzer-availability-v1"
 
@@ -78,13 +79,11 @@ def test_linked_exact_gap_fingerprint_and_confidence_many_frames(monkeypatch: py
         return None
 
     with monkeypatch.context() as old:
-        old.setattr(scanner_analyzer_availability, "runtime_answer", unavailable)
+        old.setattr(historical, "runtime_answer", unavailable)
+        old.setattr(universal_result, "analyzer_availability", historical.analyzer_availability)
         legacy = _decision(scan)
 
-    def wrong_legacy(_facts: object) -> None:
-        pytest.fail("selected analyzer projection must not fall back")
-
-    monkeypatch.setattr(scanner_analyzer_availability, "_legacy_rows", wrong_legacy)
+    assert not hasattr(scanner_analyzer_availability, "_legacy_rows")
     candidate = _decision(scan)
     assert (
         json.dumps(candidate.coverage, ensure_ascii=False).encode()
@@ -195,8 +194,12 @@ def test_prior_projection_uses_one_probe_and_preserves_gap_details(monkeypatch: 
         calls += 1
 
     monkeypatch.setattr(scanner_analyzer_availability, "runtime_answer", unavailable)
-    incomplete, gaps, basis = scanner_analyzer_availability.analyzer_availability(scan)
-    assert calls == 1 and incomplete == 1400
+    with pytest.raises(scanner_analyzer_availability.NativeAnalyzerAvailabilityError):
+        scanner_analyzer_availability.analyzer_availability(scan)
+    assert calls == 1
+    monkeypatch.setattr(historical, "runtime_answer", lambda *_args, **_kwargs: None)
+    incomplete, gaps, basis = historical.analyzer_availability(scan)
+    assert incomplete == 1400
     assert basis == [("ready", ["\u03b1", "β"]), ("offline", ["a"])] * 1400
     assert (
         gaps

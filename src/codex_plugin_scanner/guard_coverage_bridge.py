@@ -8,16 +8,10 @@ that a live harness honored a decision.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import time
-from copy import deepcopy
 from enum import Enum
-from functools import lru_cache
-from importlib.resources import files
 from typing import Any, NamedTuple, cast
 
-from .guard.contracts.scanner_coverage_table_pin import TABLE_SHA256
 from .models import PackageSummary, ScanResult
 
 GUARD_COVERAGE_BRIDGE_SCHEMA = "guard-coverage-bridge.v1"
@@ -81,39 +75,6 @@ _Selection = tuple[str, tuple[str, ...]]
 _Coverage = list[dict[str, object]]
 
 
-@lru_cache(maxsize=1)
-def _coverage_table() -> dict[str, dict[str, dict[str, object]]]:
-    """Load the native-owned static declaration projection for older/hostless scanners."""
-    try:
-        directory = files("codex_plugin_scanner.guard.contracts")
-        raw = directory.joinpath("scanner-guard-coverage-table.v1.json").read_bytes().replace(b"\r\n", b"\n")
-        if hashlib.sha256(raw).hexdigest() != TABLE_SHA256:
-            return {}
-        table = json.loads(raw)
-        contract = directory.joinpath("harness-protection-contracts.v1.json").read_bytes().replace(b"\r\n", b"\n")
-        if table["contract_sha256"] != hashlib.sha256(contract).hexdigest():
-            return {}
-    except (OSError, TypeError, UnicodeError, ValueError, KeyError):
-        return {}
-    if table.get("schema") != "guard.scanner-guard-coverage-table.v1":
-        return {}
-    result: dict[str, dict[str, dict[str, object]]] = {}
-    for harness in _NATIVE_HARNESSES:
-        rows = _checked_rows(table["coverage"].get(harness), _NATIVE_SURFACES)
-        if rows is None:
-            return {}
-        result[harness] = {cast(str, row["surface"]): row for row in rows}
-    return result
-
-
-def _legacy_projection(selections: list[_Selection]) -> list[_Coverage]:
-    table = _coverage_table()
-    return [
-        [deepcopy(row) for surface in surfaces if (row := table.get(harness, {}).get(surface)) is not None]
-        for harness, surfaces in selections
-    ]
-
-
 def _checked_rows(value: object, surfaces: tuple[str, ...]) -> _Coverage | None:
     if not isinstance(value, list):
         return None
@@ -175,11 +136,8 @@ def _project_coverage(selections: list[_Selection]) -> list[_Coverage] | None:
 
     if not selections:
         return []
-    selected = False
 
     def request() -> dict[str, object] | None:
-        nonlocal selected
-        selected = True
         if len(selections) > 64:
             return None
         return {
@@ -200,12 +158,11 @@ def _project_coverage(selections: list[_Selection]) -> list[_Coverage] | None:
             request,
             output_limit=65536,
             deadline=time.monotonic() + 5.0,
+            allow_bundled_helper=True,
+            reject_duplicate_reply_keys=True,
         )
     except (OSError, ValueError, RuntimeError, TypeError):
         return None
-    if reply is None and not selected:
-        # Old compatible runtimes and standalone scanner wheels still have this public contract.
-        return _legacy_projection(selections)
     if reply is None or set(reply) != {"schema", "coverage"} or reply["schema"] != _NATIVE_SCHEMA:
         return None
     coverage = reply["coverage"]

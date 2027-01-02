@@ -737,6 +737,14 @@ pub(super) fn run() -> Result<(), String> {
             let bytes = read_stdin_bounded()?;
             write_bytes_response(&scanner_action_report::run(&bytes)?)
         }
+        [command, flag]
+            if (command == crate::scanner_report_render::COMMAND
+                || command == crate::scanner_report_render::LARGE_COMMAND)
+                && flag == "--stdin" =>
+        {
+            let response = crate::scanner_report_render::read(command, std::io::stdin().lock())?;
+            write_json(&response)
+        }
         [command, flag] if storage_retention::is_command(command) && flag == "--stdin" => {
             let response = storage_retention::run_command(io::stdin().lock())?;
             write_bytes_response(&response)

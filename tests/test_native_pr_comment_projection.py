@@ -8,11 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from codex_plugin_scanner.guard.mdm.runtime_request import runtime_offers
+from codex_plugin_scanner.models import Finding, ScanResult, Severity
 
 from codex_plugin_scanner import action_runner, github_reporting
 from codex_plugin_scanner import pr_comment_projection as bridge
-from codex_plugin_scanner.guard.mdm.runtime_request import runtime_offers
-from codex_plugin_scanner.models import Finding, ScanResult, Severity
 
 
 def _scan(path: Path) -> ScanResult:
@@ -63,6 +63,8 @@ def test_native_comments_match_supported_legacy(tmp_path: Path, monkeypatch: pyt
         if os.environ.get("HOL_GUARD_NATIVE_REGRESSION") == "1":
             pytest.fail("matching PR comment projection runtime required")
         pytest.skip("matching PR comment projection runtime not installed")
+    from tests import github_reporting_historical_oracle as historical
+
     actual = bridge.runtime_answer
     requests = []
 
@@ -73,7 +75,13 @@ def test_native_comments_match_supported_legacy(tmp_path: Path, monkeypatch: pyt
             rendered = repr(wire)
             assert all(
                 raw not in rendered
-                for raw in ("fixture-a", "#fixture", "first [repair]", "a *message*", "equal-sort later")
+                for raw in (
+                    "fixture-a",
+                    "#fixture",
+                    "first [repair]",
+                    "a *message*",
+                    "equal-sort later",
+                )
             )
             return wire
 
@@ -91,12 +99,10 @@ def test_native_comments_match_supported_legacy(tmp_path: Path, monkeypatch: pyt
             now = datetime(2026, 12, 2, tzinfo=timezone.utc)
             with monkeypatch.context() as before:
                 before.setattr(bridge, "runtime_answer", lambda *args, **options: None)
-                expected_scan = github_reporting.build_scan_pr_comment_body(
+                expected_scan = historical.build_scan_pr_comment_body(
                     result=scan, profile="default", policy_pass=False, now=now, **kwargs
                 )
-                expected_verify = github_reporting.build_verify_pr_comment_body(
-                    verification_payload=_verify(), **kwargs
-                )
+                expected_verify = historical.build_verify_pr_comment_body(verification_payload=_verify(), **kwargs)
             monkeypatch.setattr(bridge, "runtime_answer", observe)
             actual_scan = github_reporting.build_scan_pr_comment_body(
                 result=scan, profile="default", policy_pass=False, now=now, **kwargs
@@ -110,12 +116,16 @@ def test_native_comments_match_supported_legacy(tmp_path: Path, monkeypatch: pyt
 
 @pytest.mark.parametrize("mode", ["scan", "verify"])
 def test_selected_comment_refusal_does_not_publish_or_write(
-    mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     plugin = tmp_path / "fixture-plugin"
     (plugin / ".codex-plugin").mkdir(parents=True)
     (plugin / ".codex-plugin" / "plugin.json").write_text(
-        '{"name":"fixture-plugin","version":"1.0.0","description":"Fixture"}', encoding="utf-8"
+        '{"name":"fixture-plugin","version":"1.0.0","description":"Fixture"}',
+        encoding="utf-8",
     )
     report = tmp_path / "report.json"
     sidecar = tmp_path / "sidecar.json"
@@ -157,13 +167,14 @@ def test_selected_comment_refusal_does_not_publish_or_write(
         assert isinstance(request, dict)
         if mode == "scan" and attempts == 1:
             frame = request["frame"]
+            assert frame["limit"] == 0 and frame["detailed"] is False
             return {
                 "schema": "guard.scanner-pr-comment-projection.v1",
                 "pass": frame["pass"],
                 "state": {"severity": 4, "remediation": None},
-                "rows": [[0, 2]],
+                "rows": [],
                 "empty": False,
-                "omitted": frame["total"] > frame["limit"],
+                "omitted": False,
                 "age": [3, 13],
             }
         return None
@@ -179,7 +190,11 @@ def test_selected_comment_refusal_does_not_publish_or_write(
 
         def replace_scan(*args, **kwargs):
             raw, result, *rest = original(*args, **kwargs)
-            return replace(raw, findings=scan.findings), replace(result, findings=scan.findings), *rest
+            return (
+                replace(raw, findings=scan.findings),
+                replace(result, findings=scan.findings),
+                *rest,
+            )
 
         monkeypatch.setattr(action_runner, "_scan_with_policy", replace_scan)
 

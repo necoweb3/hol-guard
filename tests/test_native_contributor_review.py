@@ -11,11 +11,13 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from codex_plugin_scanner import action_runner
-from codex_plugin_scanner import contributor_review as review
 from codex_plugin_scanner.cli import main
 from codex_plugin_scanner.guard.mdm.runtime_request import runtime_answer, runtime_offers
 from codex_plugin_scanner.models import Finding, ScanResult, Severity
+
+from codex_plugin_scanner import action_runner
+from codex_plugin_scanner import contributor_review as review
+from tests import contributor_review_historical_oracle as historical
 
 _FEATURE = "native-scanner-contributor-review-v2"
 
@@ -44,16 +46,17 @@ def test_public_json_and_markdown_keep_evidence_and_fixed_guidance(
     _require_native()
     args = _fixture(tmp_path)
     with monkeypatch.context() as old:
-        old.setattr(review, "runtime_answer", _absent)
+        old.setattr(historical, "runtime_answer", _absent)
+        from codex_plugin_scanner import reporting
+
+        old.setattr(reporting, "build_contributor_review", historical.build_contributor_review)
+        old.setattr(reporting, "contributor_review_lines", historical.contributor_review_lines)
         assert main([*args, "--format", "json"]) == 0
         before = json.dumps(json.loads(capsys.readouterr().out)["contributorReview"])
         assert main([*args, "--format", "markdown"]) == 0
         before_markdown = capsys.readouterr().out
 
-    def no_legacy(_findings: object) -> None:
-        pytest.fail("matching runtime must own contributor projection")
-
-    monkeypatch.setattr(review, "_legacy_groups", no_legacy)
+    assert not hasattr(review, "_legacy_groups")
     assert main([*args, "--format", "json"]) == 0
     after = cast(dict[str, object], json.loads(capsys.readouterr().out)["contributorReview"])
     assert cast(int, after["findingCount"]) > 0 and not after["automaticApproval"]
@@ -90,8 +93,8 @@ def test_global_rank_order_and_dedup(
     findings = base * 640
     scan = ScanResult(100, "A", (), "2026-01-01T00:00:00Z", "example", findings=findings)
     with monkeypatch.context() as old:
-        old.setattr(review, "runtime_answer", _absent)
-        expected = review.build_contributor_review(scan)
+        old.setattr(historical, "runtime_answer", _absent)
+        expected = historical.build_contributor_review(scan)
 
     original: Callable[..., dict[str, object] | None] = runtime_answer
     deadlines: list[float] = []
@@ -162,11 +165,8 @@ def test_selected_cli_failure_cannot_overwrite_existing_report(
             reply["automaticApproval"] = True
         return reply
 
-    def no_legacy(_findings: object) -> None:
-        pytest.fail("a selected contributor review failure must not fall back")
-
     monkeypatch.setattr(review, "runtime_answer", refused)
-    monkeypatch.setattr(review, "_legacy_groups", no_legacy)
+    assert not hasattr(review, "_legacy_groups")
     assert main([*args, "--format", "json", "--output", str(previous)]) == 2
     captured = capsys.readouterr()
     assert not captured.out
@@ -220,7 +220,10 @@ def test_platform_single_wire_fits_launcher_and_pure_larger_input(
     assert len(groups) == 1 and groups[0]["occurrences"] == count
     monkeypatch.setattr(review, "runtime_answer", _absent)
     larger = replace(scan, findings=(*scan.findings, sample))
-    groups = cast(list[dict[str, object]], review.build_contributor_review(larger)["groups"])
+    with pytest.raises(review.NativeContributorReviewUnavailableError):
+        review.build_contributor_review(larger)
+    monkeypatch.setattr(historical, "runtime_answer", _absent)
+    groups = cast(list[dict[str, object]], historical.build_contributor_review(larger)["groups"])
     assert len(groups) == 1 and groups[0]["occurrences"] == count + 1
 
 
@@ -244,8 +247,8 @@ def test_large_native_tier_preserves_membership_order_and_privacy(
     findings = ordinary + (source,) * 15 + ordinary if repeat else ordinary + ordinary
     scan = ScanResult(100, "A", (), "2026-01-01T00:00:00Z", "example", findings=findings)
     with monkeypatch.context() as old:
-        old.setattr(review, "runtime_answer", _absent)
-        expected = review.build_contributor_review(scan)
+        old.setattr(historical, "runtime_answer", _absent)
+        expected = historical.build_contributor_review(scan)
     received: list[str] = []
     original: Callable[..., dict[str, object] | None] = runtime_answer
 
@@ -266,11 +269,8 @@ def test_large_native_tier_preserves_membership_order_and_privacy(
 
         return original(feature, command, checked, **kwargs)
 
-    def no_legacy(_findings: object) -> None:
-        pytest.fail("large selected runtime must not fall back")
-
     monkeypatch.setattr(review, "runtime_answer", inspect)
-    monkeypatch.setattr(review, "_legacy_groups", no_legacy)
+    assert not hasattr(review, "_legacy_groups")
     assert review.build_contributor_review(scan) == expected
     assert received.count("ordinary") > 1
     assert received.count("uniform") == (3 if repeat else 0)
@@ -397,11 +397,8 @@ def test_action_selected_triage_refusal_keeps_both_reports_and_structured_output
     ) -> None:
         requests.append(request())
 
-    def no_legacy(_findings: object) -> None:
-        pytest.fail("selected Action triage must not silently fall back")
-
     monkeypatch.setattr(review, "runtime_answer", refuse)
-    monkeypatch.setattr(review, "_legacy_groups", no_legacy)
+    assert not hasattr(review, "_legacy_groups")
     assert action_runner.main() == 2
     assert len(requests) == 1
     assert "native_scanner_contributor_review_unavailable" in capsys.readouterr().err
@@ -417,14 +414,15 @@ def test_native_action_triage_preserves_json_and_sidecar_parity(
     _require_native()
     report, sidecar, _ = _action_outputs(tmp_path, monkeypatch, "scan", "json")
     with monkeypatch.context() as old:
-        old.setattr(review, "runtime_answer", _absent)
+        old.setattr(historical, "runtime_answer", _absent)
+        from codex_plugin_scanner import reporting
+
+        old.setattr(reporting, "build_contributor_review", historical.build_contributor_review)
+        old.setattr(reporting, "contributor_review_lines", historical.contributor_review_lines)
         assert action_runner.main() == 0
         baseline = cast(dict[str, object], json.loads(report.read_text(encoding="utf-8")))
 
-    def no_legacy(_findings: object) -> None:
-        pytest.fail("matching Action triage must not fall back")
-
-    monkeypatch.setattr(review, "_legacy_groups", no_legacy)
+    assert not hasattr(review, "_legacy_groups")
     assert action_runner.main() == 0
     primary = cast(dict[str, object], json.loads(report.read_text(encoding="utf-8")))
     secondary = cast(dict[str, object], json.loads(sidecar.read_text(encoding="utf-8")))

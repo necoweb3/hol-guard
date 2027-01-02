@@ -320,8 +320,10 @@ def test_selected_render_disagreement_withholds_all_host_claims(monkeypatch: pyt
     result = SimpleNamespace(
         ecosystems=("codex",), packages=(SimpleNamespace(ecosystem="codex", components=("skills",)),)
     )
-    monkeypatch.setattr(coverage, "_project_coverage", coverage._legacy_projection)
-    bridge = coverage._build_guard_coverage_bridge_compat(result)
+    from tests import guard_coverage_historical_oracle as historical
+
+    monkeypatch.setattr(historical, "_project_coverage", historical._legacy_projection)
+    bridge = historical._build_guard_coverage_bridge_compat(result)
     assert bridge is not None and bridge["harnesses"]
     markdown = coverage.guard_coverage_markdown_lines(bridge)
     text = coverage.guard_coverage_text_lines(bridge)
@@ -377,8 +379,10 @@ def test_installed_native_coverage_report_matches_compatibility_forms(monkeypatc
 
     if not runtime_offers(coverage._REPORT_FEATURE):
         pytest.skip("packaged coverage report helper unavailable")
-    monkeypatch.setattr(coverage, "_project_coverage", coverage._legacy_projection)
-    expected_fn = coverage._build_guard_coverage_bridge_compat
+    from tests import guard_coverage_historical_oracle as historical
+
+    monkeypatch.setattr(historical, "_project_coverage", historical._legacy_projection)
+    expected_fn = historical._build_guard_coverage_bridge_compat
     for ecosystems, packages in [
         (("mcp",), (("mcp", ("mcp_files",)),)),
         (("codex", "claude"), (("claude", ("mcp_files",)), ("codex", ("skills", "hooks")))),

@@ -131,11 +131,6 @@ def _presentation(row: _Rows) -> tuple[str, CiscoIntegrationStatus, str, int]:
     return "context_unavailable", CiscoIntegrationStatus.SKIPPED, unavailable, 0
 
 
-def _legacy_row(row: _Rows, package_label: str) -> IntegrationResult:
-    _, status, message, count = _presentation(row)
-    return IntegrationResult(row.name(package_label), status, message, count, _expected_metadata(row))
-
-
 def _row(row: _Rows, value: object, package_label: str) -> IntegrationResult | None:
     response = _object(value)
     if set(response) != {"kind", "status", "message", "findings", "metadata"} or response["kind"] != row.kind:
@@ -156,11 +151,7 @@ def _row(row: _Rows, value: object, package_label: str) -> IntegrationResult | N
 
 
 def _project(inputs: tuple[_Rows, ...], package_label: str) -> tuple[IntegrationResult, ...]:
-    selected = False
-
     def prepare() -> dict[str, object]:
-        nonlocal selected
-        selected = True
         return {"schema": _SCHEMA, "integrations": [row.request() for row in inputs]}
 
     try:
@@ -170,11 +161,11 @@ def _project(inputs: tuple[_Rows, ...], package_label: str) -> tuple[Integration
             prepare,
             output_limit=_MAX_REPLY,
             deadline=time.monotonic() + 5.0,
+            allow_bundled_helper=True,
+            reject_duplicate_reply_keys=True,
         )
     except (RecursionError, ValueError):
         return tuple(row.unavailable(package_label) for row in inputs)
-    if reply is None and not selected:
-        return tuple(_legacy_row(row, package_label) for row in inputs)
     if reply is not None and set(reply) == {"schema", "integrations"} and reply["schema"] == _SCHEMA:
         values = reply["integrations"]
         if isinstance(values, list):

@@ -215,7 +215,12 @@ def exchange_launch(
     frame = dict(launch)
     scanner_bytes = b""
     command = frame.get("command")
-    if isinstance(command, list) and len(command) == 3 and command[1:] == ["scanner-security-file", "--stdin"]:
+    if (
+        isinstance(command, list)
+        and len(command) == 3
+        and command[1] in ("scanner-security-file", "scanner-report-render-large")
+        and command[2] == "--stdin"
+    ):
         source = frame.get("input_text")
         if not isinstance(source, str) or not source.isascii() or not 0 < len(source) <= 32 * 1024 * 1024:
             return None, False

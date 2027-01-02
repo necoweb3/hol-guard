@@ -15,6 +15,7 @@ import pytest
 from codex_plugin_scanner import dependency_declarations as module
 from codex_plugin_scanner.cli import main
 from codex_plugin_scanner.guard.mdm.runtime_request import runtime_offers
+from tests import dependency_declaration_historical_oracle as historical
 
 _Feature = "native-dependency-declarations-v1"
 
@@ -22,7 +23,8 @@ _Feature = "native-dependency-declarations-v1"
 def _large_manifest(root: Path) -> None:
     (root / ".codex-plugin").mkdir()
     _ = (root / ".codex-plugin" / "plugin.json").write_text(
-        '{"name":"offline-fixture","version":"1.0.0","description":"Public fixture"}', encoding="utf-8"
+        '{"name":"offline-fixture","version":"1.0.0","description":"Public fixture"}',
+        encoding="utf-8",
     )
     names = [f"x{index:05x}" for index in range(60_000)]
     manifest = {
@@ -45,25 +47,44 @@ def test_large_valid_manifest_keeps_first_128_and_incomplete_on_public_cli(
     _large_manifest(tmp_path)
     original: Callable[..., dict[str, object] | None] = module.runtime_answer
 
-    def old_without_feature(*_args: object, **_kwargs: object) -> None:
-        return None
-
-    args = ["scan", str(tmp_path), "--format", "json", "--cisco-mcp-scan", "off", "--cisco-skill-scan", "off"]
+    args = [
+        "scan",
+        str(tmp_path),
+        "--format",
+        "json",
+        "--cisco-mcp-scan",
+        "off",
+        "--cisco-skill-scan",
+        "off",
+    ]
 
     def scan_graph() -> dict[str, object]:
         assert main(args) == 0
-        return cast(dict[str, object], json.loads(capsys.readouterr().out)["universal"]["artifactGraph"])
+        return cast(
+            dict[str, object],
+            json.loads(capsys.readouterr().out)["universal"]["artifactGraph"],
+        )
 
     with monkeypatch.context() as old:
-        old.setattr(module, "runtime_answer", old_without_feature)
+        old.setattr(module, "_project_declarations", historical._compatibility_projection)
         expected = scan_graph()
 
     frames: list[str] = []
     deadlines: list[float] = []
 
     def record(
-        feature: str, command: str, prepare: Callable[[], str | None], *, deadline: float, **kwargs: object
+        feature: str,
+        command: str,
+        prepare: str | Callable[[], str | None],
+        *,
+        deadline: float | None = None,
+        **kwargs: object,
     ) -> dict[str, object] | None:
+        # The native source-count report shares this transport, but is not a
+        # dependency declaration frame. Keep recording only the latter.
+        if feature != _Feature or command != "dependency-declarations":
+            return original(feature, command, prepare, deadline=deadline, **kwargs)
+        assert deadline is not None and callable(prepare)
         deadlines.append(deadline)
 
         def get_frame() -> str | None:
@@ -74,11 +95,8 @@ def test_large_valid_manifest_keeps_first_128_and_incomplete_on_public_cli(
 
         return original(feature, command, get_frame, deadline=deadline, **kwargs)
 
-    def no_legacy(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("matching runtime must own large dependency projection")
-
     monkeypatch.setattr(module, "runtime_answer", record)
-    monkeypatch.setattr(module, "_compatibility_projection", no_legacy)
+    assert not hasattr(module, "_compatibility_projection")
     actual = scan_graph()
     assert actual == expected and actual["truncated"] is True
     assert len([node for node in cast(list[dict[str, object]], actual["nodes"]) if node["kind"] == "dependency"]) == 128
@@ -105,7 +123,8 @@ def test_later_frame_failure_discards_earlier_public_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     _ = (tmp_path / "package.json").write_text(
-        '{"dependencies":{"fixture-a":"","fixture-b":"","fixture-c":""}}', encoding="utf-8"
+        '{"dependencies":{"fixture-a":"","fixture-b":"","fixture-c":""}}',
+        encoding="utf-8",
     )
     monkeypatch.setattr(module, "_MAX_TOKEN_ROWS", 1)
     clock = [10.0]
@@ -118,27 +137,31 @@ def test_later_frame_failure_discards_earlier_public_rows(
         prepare: Callable[[], str | None],
         *,
         deadline: float,
-        on_dispatch: Callable[[], None],
         **_kwargs: object,
     ) -> dict[str, object] | None:
         calls.append(deadline)
         assert prepare() is not None
-        on_dispatch()
+        assert _kwargs.get("allow_bundled_helper") is True
         if len(calls) == 2:
             return (
-                {"schema": module._SCHEMA, "declarations": [["npm", ["unknown"]]], "incomplete": False}
+                {
+                    "schema": module._SCHEMA,
+                    "declarations": [["npm", ["unknown"]]],
+                    "incomplete": False,
+                }
                 if (failure == "malformed")
                 else None
             )
         if failure == "deadline":
             clock[0] = deadline
-        return {"schema": module._SCHEMA, "declarations": [["npm", ["runtime"]]], "incomplete": False}
-
-    def no_legacy(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("selected runtime failure must not use compatibility or publish partial rows")
+        return {
+            "schema": module._SCHEMA,
+            "declarations": [["npm", ["runtime"]]],
+            "incomplete": False,
+        }
 
     monkeypatch.setattr(module, "runtime_answer", send)
-    monkeypatch.setattr(module, "_compatibility_projection", no_legacy)
+    assert not hasattr(module, "_compatibility_projection")
     assert module.read_dependency_declarations(tmp_path) == ((), True)
     assert calls == ([15.0] if failure == "deadline" else [15.0, 15.0])
 
@@ -147,7 +170,8 @@ def test_global_cap_and_public_multiplicity_across_uncapped_frames(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _ = (tmp_path / "package.json").write_text(
-        json.dumps({"dependencies": {f"synthetic-{index}": "" for index in range(130)}}), encoding="utf-8"
+        json.dumps({"dependencies": {f"synthetic-{index}": "" for index in range(130)}}),
+        encoding="utf-8",
     )
     monkeypatch.setattr(module, "_MAX_TOKEN_ROWS", 80)
 
@@ -155,13 +179,11 @@ def test_global_cap_and_public_multiplicity_across_uncapped_frames(
         _feature: str,
         _command: str,
         prepare: Callable[[], str | None],
-        *,
-        on_dispatch: Callable[[], None],
         **_kwargs: object,
     ) -> dict[str, object]:
         wire = prepare()
         assert wire is not None
-        on_dispatch()
+        assert _kwargs.get("allow_bundled_helper") is True
         rows = cast(list[object], json.loads(wire)["manifests"][0]["entries"])
         return {
             "schema": module._SCHEMA,
