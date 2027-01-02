@@ -448,6 +448,12 @@ def test_authorization_cause_allowlist_matches_native_sites() -> None:
                 }
                 windows = (native / "contained_workspace_sink_windows.rs").read_text(encoding="utf-8")
                 sites.update(re.findall(r'const NOT_BOXED: &str = "([a-z_]+)"', windows))
+            elif arg == "CHANGED":
+                # The read-only child names its changed-receipt refusal once.
+                assert path.name == "contained_workspace_sink_windows_readonly.rs"
+                (site,) = re.findall(r'const CHANGED: &str = "([^"]*)"', source)
+                assert re.fullmatch(r"[a-z_]+", site), (path.name, site)
+                sites.add(site)
             else:
                 assert re.fullmatch(r'"[a-z_]+"', arg), (path.name, arg)
                 sites.add(arg[1:-1])
