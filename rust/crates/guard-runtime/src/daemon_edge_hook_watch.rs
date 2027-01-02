@@ -11,17 +11,14 @@ use std::path::Path;
 
 use guard_command::browser_hook_mcp::hook_browser_mcp_call;
 use guard_command::harness_identity::canonical_harness_id;
-use guard_command::supply_chain_package_eval::ConfigLoaderApi;
 use serde_json::{json, Map, Value};
 
 use super::envelopes::{refusal, STARTUP_TRANSIENT_CODES};
 use super::payload_reference;
 use crate::codex_hook_bridge::recovery::daemon_recovery;
-use crate::guard_config_harness::effective_map;
 use crate::hook_payload_facts_op::names_only_tool_calls;
-use crate::hook_policy_admission_op::clears_by_waiting;
-use crate::hook_watch_posture::harness_in_watch;
-use crate::package_authority_config::ResidentConfigLoader;
+use crate::hook_policy_admission_op::{clears_by_waiting, error_name};
+use crate::hook_watch_posture::{harness_in_watch, set_to_watch};
 
 /// The apps whose hook reads an empty answer as "no opinion", which leaves
 /// the call to the app's own permission flow. The others keep the refusal.
@@ -48,16 +45,38 @@ pub(super) fn unless_watched(
     }
 }
 
-/// The code of `refused`, or none when the policy publisher failed with an
-/// error that waiting is not known to clear. Its faults share one code, and in
-/// Watch the refusal is the only place that names a lasting one.
-pub(super) fn passing_code(refused: &Value) -> &str {
-    let passes = refused["policy_failure"]
+/// `reply`, the answer to `refused`, which a step before the review raised, or
+/// what a watched app gets instead.
+///
+/// Every failure to publish the policy lets the call go on: whatever broke,
+/// Guard was told not to stop this app. One that waiting is not known to clear
+/// may need a repair, so the answer warns about it. A starting daemon has not
+/// had its chance to publish yet and says nothing.
+pub(super) fn unless_watched_unprepared(
+    guard_home: &Path,
+    harness: &str,
+    payload: &Map<String, Value>,
+    (refused, reply): (&Value, Value),
+    starting: bool,
+) -> Value {
+    let code = refusal(refused).map_or("", |(_, code)| code);
+    // A reply that stops nothing already needs no Watch, and claims none.
+    if reply == json!({}) {
+        return reply;
+    }
+    let answer = unless_watched(guard_home, harness, payload, (code, reply));
+    let lasting = refused["policy_failure"]
         .as_object()
-        .is_none_or(clears_by_waiting);
-    refusal(refused)
-        .filter(|_| passes)
-        .map_or("", |(_, code)| code)
+        .filter(|state| !starting && !clears_by_waiting(state));
+    match lasting {
+        Some(state) if answer == json!({}) => json!({"systemMessage": warning(state)}),
+        _ => answer,
+    }
+}
+
+fn warning(state: &Map<String, Value>) -> String {
+    let named = error_name(state).map_or_else(String::new, |code| format!(" ({code})"));
+    format!("HOL Guard is only watching this app, so this action went on, but Guard could not review it: its policy could not be prepared{named}. If this keeps appearing, run `hol-guard doctor` in a terminal.")
 }
 
 /// Whether `payload` runs one of Guard's own recovery commands.
@@ -96,20 +115,6 @@ fn names_its_call(payload: &Map<String, Value>) -> bool {
     given(["tool_name", "toolName"]).next().is_some()
         && given(["tool_name", "toolName"]).all(named)
         && given(["tool_input", "toolInput"]).all(Value::is_object)
-}
-
-/// Whether the current settings put `harness` in Watch. The signed posture
-/// alone is not enough while a daemon runs: when the user turns protection
-/// back on, it still names Watch until the new policy is published, and that
-/// publish is one of the reasons a call goes unreviewed.
-fn set_to_watch(guard_home: &Path, harness: &str) -> bool {
-    let Ok(config) = ResidentConfigLoader.load_guard_config(guard_home, None, false) else {
-        return false;
-    };
-    let postures = config.harness_postures.unwrap_or_default();
-    effective_map(&config.protection_posture, &postures)
-        .get(harness)
-        .is_some_and(|posture| posture == "watch")
 }
 
 #[cfg(test)]

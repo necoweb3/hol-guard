@@ -252,6 +252,11 @@ fn publish(
             return Err(ERROR.into());
         };
         let policy_digest = policy_digest.to_owned();
+        if let (Some(authority), Some(home)) = (&settings.posture_authority, state_base.parent()) {
+            let mode = snapshot["mode"].as_str().unwrap_or_default();
+            let binding = (generation, policy_digest.as_str());
+            authority.postures.announce(home, binding, mode);
+        }
         // A business binding keeps one deadline for the build and the push;
         // otherwise the push gets its own full window.
         let push_timeout_ms = match (business, renewal.is_some() || retirement.is_some()) {

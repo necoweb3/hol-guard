@@ -80,7 +80,11 @@ fn sidecar_json(sidecar: &Sidecar) -> Vec<u8> {
 }
 
 fn snapshot_in_mode(home: &Path, mode: &str) -> PolicySnapshotV3 {
-    let mut snapshot = signed_snapshot(5, &KEY, home);
+    snapshot_at(home, 5, mode)
+}
+
+pub(crate) fn snapshot_at(home: &Path, generation: u64, mode: &str) -> PolicySnapshotV3 {
+    let mut snapshot = signed_snapshot(generation, &KEY, home);
     snapshot.mode = mode.to_owned();
     snapshot.policy_digest = policy_digest(&snapshot).unwrap();
     snapshot.integrity.mac = integrity_mac(&snapshot, &KEY).unwrap();
@@ -108,6 +112,16 @@ pub(crate) fn sign_postures(home: &Path, mode: &str, postures: &[(&str, &str)]) 
     write_posture_state(home, &snapshot, &KEY, Some(&signed));
 }
 
+/// Save `snapshot` as the daemon does before the publisher has its ACK.
+pub(crate) fn save_acked_snapshot(home: &Path, snapshot: &Value) {
+    let snapshot: PolicySnapshotV3 = serde_json::from_value(snapshot.clone()).unwrap();
+    let state = home.join(STATE_DIRECTORY);
+    for name in [AUTHORITY_FILE_NAME, "policy-verifier.key"] {
+        fs::remove_file(state.join(name)).unwrap();
+    }
+    write_posture_state(home, &snapshot, &KEY, None);
+}
+
 fn write_posture_state(
     home: &Path,
     snapshot: &PolicySnapshotV3,
@@ -115,7 +129,9 @@ fn write_posture_state(
     sidecar: Option<&[u8]>,
 ) {
     let state = home.join(STATE_DIRECTORY);
-    fixture_directory(&state);
+    if !state.is_dir() {
+        fixture_directory(&state);
+    }
     #[cfg(unix)]
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     private_file(&state.join("policy-verifier.key"), key);

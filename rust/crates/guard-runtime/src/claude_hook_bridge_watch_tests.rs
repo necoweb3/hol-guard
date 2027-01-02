@@ -160,3 +160,58 @@ fn a_protected_harness_is_still_denied_when_its_daemon_answers_with_no_decision(
         daemon.join().unwrap();
     }
 }
+
+/// A warning is no decision. It reaches the user of a watched app, and lets
+/// nothing through for a protected one.
+#[test]
+fn a_warning_reaches_a_watched_app_and_never_a_protected_one() {
+    if running_inside_cursor() {
+        return;
+    }
+    let warning = r#"{"systemMessage":"Guard could not review this action."}"#;
+    for (index, event) in [PRE_TOOL_USE, PERMISSION_REQUEST].into_iter().enumerate() {
+        for posture in ["watch", "protected"] {
+            let (home, daemon) = home_with_daemon(
+                &format!("warning-{posture}-{index}"),
+                vec![Exchange::Hook(200, warning.to_owned())],
+            );
+            sign_postures(&home.home, "enforce", &[("claude-code", posture)]);
+            let output = respond(&live_config(&home), event);
+            if posture == "watch" {
+                assert_eq!(output, warning);
+            } else {
+                assert!(denied(&output), "{output}");
+            }
+            daemon.join().unwrap();
+        }
+    }
+}
+
+/// The same holds for a warning that answers the retry after a restart.
+#[test]
+fn a_warning_after_a_restart_never_reaches_a_protected_app() {
+    if running_inside_cursor() {
+        return;
+    }
+    let warning = r#"{"systemMessage":"Guard could not review this action."}"#;
+    for posture in ["watch", "protected"] {
+        let (home, daemon) = home_with_daemon(
+            &format!("warning-retry-{posture}"),
+            vec![
+                Exchange::Hook(500, "{}".to_owned()),
+                Exchange::ProveIdentity,
+                Exchange::Hook(200, warning.to_owned()),
+            ],
+        );
+        sign_postures(&home.home, "enforce", &[("claude-code", posture)]);
+        let mut config: Value = serde_json::from_str(&live_config(&home)).unwrap();
+        config["recovery_command"] = json!(["/bin/sh", "-c", "exit 0"]);
+        let output = respond(&config.to_string(), PRE_TOOL_USE);
+        if posture == "watch" {
+            assert_eq!(output, warning);
+        } else {
+            assert!(denied(&output), "{output}");
+        }
+        assert_eq!(daemon.join().unwrap().len(), 2);
+    }
+}

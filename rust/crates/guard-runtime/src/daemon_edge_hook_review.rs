@@ -506,8 +506,16 @@ impl Hook<'_> {
                 return over_capacity(hook_scheduler::DEADLINE_EXHAUSTED);
             }
             let reply = prepare_refusal(&reply_harness, &reply_event, refused, &payload, starting);
-            let code = watch::passing_code(refused);
-            return reply.map_or_else(unavailable, |reply| unless_watched(code, reply));
+            return reply.map_or_else(unavailable, |reply| {
+                let answers = (refused, reply);
+                watch::unless_watched_unprepared(
+                    own_home,
+                    &reply_harness,
+                    &payload,
+                    answers,
+                    starting,
+                )
+            });
         }
         if let Some(answer) = self.lifecycle(&reply_harness, &event, &payload, expires) {
             permit.release();

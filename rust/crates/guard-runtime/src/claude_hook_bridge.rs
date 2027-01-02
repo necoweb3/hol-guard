@@ -19,8 +19,8 @@ use crate::claude_hook_bridge_http::{remaining, MINIMUM_OPERATION};
 use crate::claude_hook_bridge_input::MAX_HOOK_INPUT_BYTES;
 use crate::claude_hook_bridge_recovery::launcher_recovery;
 use crate::claude_hook_bridge_render::{
-    control_plane_failure, degraded, event_name, hook_decision, limit_denied, py_strip,
-    should_suppress_output, DEFAULT_EVENT,
+    control_plane_failure, degraded, event_name, hook_decision, is_watch_warning, limit_denied,
+    py_strip, should_suppress_output, DEFAULT_EVENT,
 };
 use crate::claude_hook_bridge_transport::{
     authenticated_claude_hook_response, daemon_proves_identity, json_failure, BridgeError,
@@ -261,12 +261,7 @@ impl Bridge<'_> {
         };
         let error = match answered {
             Ok(reply) => {
-                // A reply that is not a decision answers nothing, so it takes
-                // the same Watch check as a daemon that never replied.
-                let body = match reply {
-                    Some(body) => self.settle_prompt_outage(body, state_path),
-                    None => self.unanswered(degraded(malformed, &self.data), state_path),
-                };
+                let body = self.settle(reply, malformed, state_path);
                 if should_suppress_output(&self.data, &body) {
                     return None;
                 }
@@ -288,16 +283,26 @@ impl Bridge<'_> {
         })
     }
 
+    /// The answer for a reply that arrived. One without a decision, a Watch
+    /// warning included, answers nothing: the daemon-down Watch check.
+    fn settle(&self, reply: Option<String>, malformed: &str, state_path: &Path) -> String {
+        match reply {
+            Some(body) if !is_watch_warning(&body, &self.data) => {
+                self.settle_prompt_outage(body, state_path)
+            }
+            other => {
+                let answer = self.unanswered(degraded(malformed, &self.data), state_path);
+                other.filter(|_| answer == "{}").unwrap_or(answer)
+            }
+        }
+    }
+
     /// A daemon that ran out of time on a prompt answers with its outage
-    /// block ("could not check this prompt"), most often on the first hook
-    /// after an idle spell, when the daemon is slow to warm up and the bridge
-    /// has already spent most of the hook deadline. That answer is not a
+    /// block, most often on the first hook after an idle spell. That is not a
     /// verdict on the prompt, so the bridge asks again: the resident first,
-    /// whose lane is usually back by now, then the daemon if time is left.
-    /// When neither can answer, the prompt gets the same response as a
-    /// daemon that never replied: it continues, with the local-secrets
-    /// notice where the prompt asks for secrets. Every tool call the prompt
-    /// leads to is still reviewed. Any other block is returned unchanged.
+    /// whose lane is usually back by now, then the daemon if time is left. With
+    /// neither, the prompt continues as if no daemon replied, and every tool
+    /// call it leads to is still reviewed. Any other block returns unchanged.
     fn settle_prompt_outage(&self, body: String, state_path: &Path) -> String {
         if !is_prompt_outage(&body, &self.data) {
             return body;
@@ -371,8 +376,7 @@ impl Bridge<'_> {
             }
             let malformed = format!("{reason}; recovered daemon returned malformed hook JSON");
             match self.exchange(state_path, self.deadline, miss) {
-                Ok(Some(body)) => return self.settle_prompt_outage(body, state_path),
-                Ok(None) => return self.unanswered(degraded(&malformed, &self.data), state_path),
+                Ok(reply) => return self.settle(reply, &malformed, state_path),
                 Err(error) => reason = format!("{reason}; daemon recovery retry failed: {error}"),
             }
         }
