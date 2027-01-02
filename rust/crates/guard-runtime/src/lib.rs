@@ -726,6 +726,8 @@ mod guard_config_update_coerce;
 mod guard_config_update_harness;
 mod guard_config_update_settings;
 mod guard_config_update_value;
+#[cfg(unix)]
+mod guard_core_launcher;
 mod guard_home_resolve;
 mod guard_paths;
 mod guard_product_copy;

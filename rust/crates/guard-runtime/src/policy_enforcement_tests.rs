@@ -88,7 +88,7 @@ pub(crate) fn snapshot(policy: EffectiveNativePolicyV3) -> PolicySnapshotV3 {
     }
 }
 
-fn post_request(payload: Value) -> NativeHookRequestV1 {
+pub(super) fn post_request(payload: Value) -> NativeHookRequestV1 {
     NativeHookRequestV1 {
         protocol_version: NATIVE_PROTOCOL_VERSION,
         request_id: Some("policy-test".into()),

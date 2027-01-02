@@ -3356,6 +3356,14 @@
   },
   {
    "verdict": "windows-unsupported",
+   "note": "Windows recognises none of Guard's own Cluster tools, the stricter answer: a call to one keeps the review every other connected tool gets. Apps there cannot ask a Cluster yet.",
+   "file": "rust/crates/guard-runtime/src/policy_enforcement_own_tools.rs",
+   "item": "fn own_tool( _: &str, _: &Value, tool: &str, _: Option<&str>, _: Option<&str>, _: Option<&GuardExecutionEnvironmentV1>, ) -> bool",
+   "cfg": "not(unix)",
+   "body": "e08c45d08936"
+  },
+  {
+   "verdict": "windows-unsupported",
    "note": "The Python reader and writer needed `os.geteuid` and directory descriptors (`dir_fd`), neither of which exists on Windows, so local policy files were never readable there. This arm refuses with `policy_parent_unavailable`, the code Python's folder walk raised for an unopenable folder, rather than reading a file whose owner and link count it cannot check.",
    "file": "rust/crates/guard-runtime/src/policy_file_io.rs",
    "item": "mod platform",

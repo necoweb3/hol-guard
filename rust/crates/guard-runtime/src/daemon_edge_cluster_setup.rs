@@ -3,9 +3,9 @@ use super::{context_assistance::settings_gate, ReadConfig};
 use crate::agent_network_local::{local_app_ids, network_epoch};
 use crate::browser_driver_connect::{settings_path, write, Environment};
 use crate::cloud_actions_host_config::{plan_server_text, remove_server_text};
+use crate::guard_core_launcher::{core_launcher, owned, MCP_SERVE_ARGS};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -100,9 +100,7 @@ fn setup(config: &ReadConfig, input: &Map<String, Value>) -> Option<(u16, Value)
         _ if settings_path(app, &environment)? == path => app,
         _ => return None,
     };
-    let launcher = environment
-        .home
-        .join("Library/Application Support/org.hol.guard.desktop/core/current-hol-guard");
+    let launcher = core_launcher(&environment.home);
     if !owned(&environment.home, &launcher, true) || !owned(&environment.home, &path, false) {
         return None;
     }
@@ -120,7 +118,7 @@ fn setup(config: &ReadConfig, input: &Map<String, Value>) -> Option<(u16, Value)
             .map(|file| Sha256::digest(file.bytes))
     };
     let reviewed_launcher = launcher_digest()?;
-    let args = ["mcp", "serve", "--stdio"].map(String::from);
+    let args = MCP_SERVE_ARGS.map(String::from);
     let before = write::read_settings(&path).ok()?;
     let mut text = before
         .as_deref()
@@ -296,32 +294,4 @@ fn codex_tool_refresh(text: &str) -> Result<Option<String>, toml_edit::TomlError
     }
     features.insert(KEY, toml_edit::value(true));
     Ok(Some(document.to_string()))
-}
-
-// Require an existing private tree with no redirected components. Only the final
-// settings file may be absent. A custom config root stays on the manual path.
-fn owned(home: &Path, path: &Path, executable: bool) -> bool {
-    let Ok(root) = home.metadata() else {
-        return false;
-    };
-    if !home.is_absolute()
-        || home.canonicalize().as_deref().ok() != Some(home)
-        || root.uid() != nix::unistd::Uid::effective().as_raw()
-        || root.mode() & 0o022 != 0
-    {
-        return false;
-    }
-    path.ancestors()
-        .take_while(|p| *p != home)
-        .all(|p| match p.symlink_metadata() {
-            Ok(m) if m.uid() == root.uid() && m.mode() & 0o022 == 0 => {
-                if p == path {
-                    m.is_file() && m.nlink() == 1 && (!executable || m.mode() & 0o100 != 0)
-                } else {
-                    m.is_dir()
-                }
-            }
-            Err(e) => !executable && p == path && e.kind() == std::io::ErrorKind::NotFound,
-            _ => false,
-        })
 }

@@ -37,6 +37,11 @@ use files::{bounded_text, json_object};
 #[path = "policy_enforcement_browser_launch_env.rs"]
 mod env;
 pub(super) use env::names as env_names;
+#[cfg(unix)]
+#[path = "policy_enforcement_browser_launch_own.rs"]
+mod own;
+#[cfg(unix)]
+pub(super) use own::{entries_behind, entries_launched_as};
 
 #[cfg(test)]
 thread_local! {
@@ -424,6 +429,9 @@ enum Select<'a> {
     Token(String),
     /// Every entry whose name reads as this token in a Claude Code tool name.
     ToolName(String),
+    /// Every entry whose name, read as in a tool name, could start this `<server>_<tool>` name.
+    #[cfg(unix)]
+    Behind(&'a str),
     /// Every entry.
     Every,
     /// Every entry whose command and arguments, joined by spaces, are this command line.
@@ -445,6 +453,10 @@ fn push_entries(
             Select::Name(server) => name == server,
             Select::Token(token) => name.replace('-', "_") == *token,
             Select::ToolName(token) => tool_name_token(name) == *token,
+            #[cfg(unix)]
+            Select::Behind(tool) => tool
+                .strip_prefix(tool_name_token(name).as_str())
+                .is_some_and(|rest| rest.starts_with('_')),
             Select::Every | Select::Command(_) => true,
         };
         if !selected {
