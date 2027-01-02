@@ -7,15 +7,15 @@ import os
 from pathlib import Path
 from typing import cast
 
-from ..extension_builder.errors import BuilderError
-from ..extension_builder.io import read_bytes
-from ..native_daemon_manage import (
+from codex_plugin_scanner.guard.extension_builder.errors import BuilderError
+from codex_plugin_scanner.guard.extension_builder.io import read_bytes
+from codex_plugin_scanner.guard.native_daemon_manage import (
     _guard_daemon_pid_is_running,  # pyright: ignore[reportPrivateUsage]
     _guard_daemon_pid_matches_command,  # pyright: ignore[reportPrivateUsage]
     load_authenticated_daemon_state,
     load_daemon_lifecycle_events,
 )
-from ..native_daemon_peer import load_guard_daemon_endpoint_url
+from codex_plugin_scanner.guard.native_daemon_peer import load_guard_daemon_endpoint_url
 
 _STATE_BYTES = 64 * 1024
 _PID_MAX = (1 << (32 if os.name == "nt" else 31)) - 1

@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, BinaryIO, Literal, cast
+from typing import Any, BinaryIO, Literal, TypedDict, cast
 
 from ..version import __version__
 from .fork_safety import forget_in_child
@@ -28,6 +28,11 @@ from .native_daemon_failure import with_failure_code as coded
 from .native_daemon_launch_environment import DESKTOP_ENV_KEYS as _DESKTOP_ENV_KEYS
 from .native_daemon_launch_environment import LAUNCHER_ENV_KEYS, SOURCE_COMPILER_ENV_KEYS, launch_environment_fields
 from .private_file_io import read_private_regular_text
+
+
+class _ReportHelperOptions(TypedDict, total=False):
+    allow_bundled_helper: bool
+
 
 GUARD_DAEMON_COMPATIBILITY_VERSION = 2
 GUARD_DAEMON_POLL_INTERVAL_SECONDS = 0.1
@@ -150,6 +155,12 @@ def _daemon_manage(
         payload["budget_ms"] = min(int(budget * 1000), 600_000)
         return payload
 
+    # Only these read-only, explicitly versioned report operations may select
+    # the current manifest-verified helper instead of an older resident.
+    report_helper = (op == "status_report" and extra_features == ("daemon-status-report-v1",)) or (
+        op == "reliability" and extra_features == ("daemon-reliability-text-v1",)
+    )
+    report_options: _ReportHelperOptions = {"allow_bundled_helper": True} if report_helper else {}
     return runtime_answer(
         "daemon-manage-v1",
         "daemon-manage",
@@ -158,6 +169,7 @@ def _daemon_manage(
         deadline=manage_deadline + 1.0,
         extra_features=extra_features,
         allow_windows_breakaway=allow_windows_breakaway,
+        **report_options,
     )
 
 

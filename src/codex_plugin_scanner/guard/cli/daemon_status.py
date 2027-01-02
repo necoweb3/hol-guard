@@ -8,19 +8,9 @@ from typing import cast
 
 from ...version import __version__
 from ..native_daemon_manage import _current_state, _daemon_manage  # pyright: ignore[reportPrivateUsage]
-from ..native_runtime import native_runtime_status
 
 _FEATURE = "daemon-status-report-v1"
 _PID_MAX = (1 << (32 if os.name == "nt" else 31)) - 1
-
-
-def _offline() -> dict[str, object]:
-    return {
-        "running": False,
-        "version": __version__,
-        "cli_version": __version__,
-        "daemon_version": None,
-    }
 
 
 def _validated_report(answer: dict[str, object] | None) -> dict[str, object] | None:
@@ -68,7 +58,7 @@ def _native_status_report(guard_home: Path) -> dict[str, object]:
     args: dict[str, object] = {"cli_version": __version__}
     result = _validated_report(_daemon_manage("status_report", guard_home, args=args, extra_features=(_FEATURE,)))
     if result is None:
-        return _offline()
+        raise RuntimeError("Guard daemon status is unavailable: the native report could not be verified.")
     # Native observation can report absent or stale daemons without the current
     # runtime fingerprint. Recheck only when a live port still needs verification.
     if result["running"] is not True or "port" not in result or "url" in result:
@@ -84,17 +74,6 @@ def _native_status_report(guard_home: Path) -> dict[str, object]:
 
 
 def daemon_status_payload(guard_home: Path) -> dict[str, object]:
-    status = native_runtime_status()
-    if (
-        status.available
-        and status.compatible
-        and status.capabilities is not None
-        and _FEATURE in status.capabilities.features
-    ):
-        result = _native_status_report(guard_home)
-    else:
-        from .daemon_status_legacy import legacy_daemon_status
-
-        result = legacy_daemon_status(guard_home, __version__)
+    result = _native_status_report(guard_home)
     # Keep existing JSON order and common CLI sanitization.
     return {"running": result.pop("running"), "guard_home": str(guard_home), **result}

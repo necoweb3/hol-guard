@@ -150,19 +150,19 @@ def test_legacy_daemon_status_keeps_verified_desktop_endpoint_after_running_chec
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from codex_plugin_scanner.guard.cli import daemon_status_legacy
+    from tests import daemon_status_historical_oracle
 
     guard_home = tmp_path / "guard-home"
     monkeypatch.setattr(manager, "__version__", "3.0.88")
-    monkeypatch.setattr(daemon_status_legacy, "_guard_daemon_pid_is_running", lambda _pid: True)
+    monkeypatch.setattr(daemon_status_historical_oracle, "_guard_daemon_pid_is_running", lambda _pid: True)
     monkeypatch.setattr(
-        daemon_status_legacy,
+        daemon_status_historical_oracle,
         "_guard_daemon_pid_matches_command",
         lambda _pid, expected_guard_home=None: True,
     )
 
     with _signed_desktop_daemon(guard_home) as (daemon_url, _token):
-        output = daemon_status_legacy.legacy_daemon_status(guard_home, "3.0.88")
+        output = daemon_status_historical_oracle.legacy_daemon_status(guard_home, "3.0.88")
     assert output["running"] is True
     assert output["version"] == _DESKTOP_CORE_VERSION
     assert output["url"] == daemon_url

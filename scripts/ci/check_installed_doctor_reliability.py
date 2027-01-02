@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import os
@@ -10,7 +11,7 @@ import runpy
 import subprocess
 import sys
 import time
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -55,13 +56,30 @@ def _installed_console(wheel: Path) -> Path:
     return console
 
 
-def _observe(console: Path, args: list[str], home: Path) -> str:
+def _observe(console: Path, args: list[str], home: Path, *, older_selected: bool = False) -> str:
     from codex_plugin_scanner.guard import native_runtime
-    from codex_plugin_scanner.guard.cli import commands_router, doctor_reliability
+    from codex_plugin_scanner.guard.cli import commands_router
 
     real = native_runtime._run_native_process  # pyright: ignore[reportPrivateUsage]
-    matching = native_runtime.native_runtime_status().identity
-    assert matching is not None
+    selected = native_runtime.native_runtime_status()
+    matching, caps = selected.identity, selected.capabilities
+    assert matching is not None and caps is not None
+    previous = dataclasses.replace(
+        selected,
+        identity=dataclasses.replace(matching, path=home / "synthetic-prior-runtime"),
+        capabilities=dataclasses.replace(caps, features=tuple(f for f in caps.features if f != _FEATURE)),
+    )
+    helper = native_runtime.native_bundled_helper_status
+    helper_calls: list[Path] = []
+
+    def checked_helper(*, deadline_monotonic: float) -> native_runtime.NativeRuntimeStatus:
+        answer = helper(deadline_monotonic=deadline_monotonic)
+        assert answer.manifest is not None and answer.identity is not None and answer.identity == matching
+        helper_calls.append(answer.identity.path)
+        return answer
+
+    if older_selected:
+        _ = helper(deadline_monotonic=time.monotonic() + 10)
     calls: list[str] = []
     text = "--json" not in args
 
@@ -99,7 +117,10 @@ def _observe(console: Path, args: list[str], home: Path) -> str:
     with (
         patch.object(sys, "argv", [str(console), *args]),
         patch.object(native_runtime, "_run_native_process", invoke),
-        patch.object(doctor_reliability, "render_reliability_report", forbidden),
+        patch.object(native_runtime, "native_runtime_status", return_value=previous)
+        if older_selected
+        else nullcontext(),
+        patch.object(native_runtime, "native_bundled_helper_status", checked_helper),
         patch.object(commands_router, "enforce_lifecycle_gate", forbidden),
         redirect_stdout(out),
     ):
@@ -111,6 +132,7 @@ def _observe(console: Path, args: list[str], home: Path) -> str:
         else:
             raise RuntimeError("installed console did not exit")
     assert calls == ["reliability"]
+    assert helper_calls == ([matching.path] if older_selected else [])
     return out.getvalue()
 
 
@@ -160,7 +182,11 @@ def _run_case(console: Path, root: Path, home: Path, *, populated: bool) -> None
         else:
             # These are distinct live inventories. Compare everything except
             # the validated process sample; fixture-backed output stays exact.
-            assert _stable_text(actual) == _stable_text(observed)
+            assert (
+                _stable_text(actual)
+                == _stable_text(observed)
+                == _stable_text(_observe(console, argv, home, older_selected=True))
+            )
         raw.append(actual)
     text, encoded = raw
     report = _stable_json(encoded)
