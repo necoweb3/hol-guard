@@ -174,6 +174,23 @@ def test_recorded_matching_cases_pin_the_endpoint_identity_assertions() -> None:
     assert direct.count(True) == 24 and direct.count(False) == 8
 
 
+def test_openfigma_requires_local_enablement_for_review() -> None:
+    catalog_id = "command.mcp-openfigma-mcp"
+    payload = json.loads((_MCP_SOURCES / "mcp.openfigma-mcp.json").read_text(encoding="utf-8"))
+    identity = _identity("npx", payload["launch"]["package"])
+    decide = extension_driver.apply_contributed_mcp_decision
+    cloud = _AuthorityStore((_layer(ControlLayerKind.SIGNED_CLOUD, catalog_id, ControlState.ENABLED),))
+    local = _AuthorityStore((_layer(ControlLayerKind.LOCAL_ADMIN, catalog_id, ControlState.ENABLED),))
+    disabled = _AuthorityStore((_layer(ControlLayerKind.LOCAL_ADMIN, catalog_id, ControlState.DISABLED),))
+    for tool in ("delete_node", "run_script", "import_website", "export_node_to_file", "unlisted_tool"):
+        call = _artifact(identity, tool)
+        for store in (_AuthorityStore(), cloud, disabled):
+            assert decide(store, call, "allow") is None
+        assert decide(local, call, "allow")[:2] == ("review", "catalog-mcp-extension")
+        assert decide(local, call, "block") is None
+    assert decide(local, _artifact(identity, "get_outline"), "allow") is None
+
+
 def test_inactive_extension_decides_nothing_natively() -> None:
     artifact = _artifact(_identity("npx", "@modelcontextprotocol/server-filesystem"), "write_file")
     assert extension_driver.apply_contributed_mcp_decision(_AuthorityStore(), artifact, "allow") is None
