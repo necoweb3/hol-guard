@@ -38,7 +38,7 @@ export function InboxRequests({ disabled, select }: {
       const profiles = list.profiles.filter(p => !p.isDefault && p.thisDevice);
       setPage({ ...list, profiles });
       if (!profiles.length) {
-        setMessage("Set up or link your own profile first. Then give your cloud agent a separate profile.");
+        setMessage("Set up or link your own profile first. Then give your agent a separate profile.");
         return;
       }
       const target = id ?? (profiles.length === 1 ? profiles[0].id : undefined);
@@ -72,7 +72,7 @@ export function InboxRequests({ disabled, select }: {
   return <div className="my-3 space-y-2">
     <ActionButton variant={needsConsent ? "quiet" : "outline"} disabled={disabled || busy} onClick={() => void load()}>
       {busy && "Checking…"}
-      {!busy && (page || needsConsent ? "Check again" : "Find my cloud agent")}
+      {!busy && (page || needsConsent ? "Check again" : "Find my agent")}
     </ActionButton>
     {page && page.profiles.length > 1 && <div className="flex flex-wrap gap-2">
       {page.profiles.map(p => <ActionButton key={p.id} variant="quiet" disabled={disabled || busy}

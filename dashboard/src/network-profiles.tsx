@@ -26,6 +26,9 @@ export function useEnrollmentScope(profile?: GuardCloudUserProfile | null, works
   return revision;
 }
 
+const inboxOptions = ["Grok", "Muse", "another agent"] as const;
+type InboxOption = typeof inboxOptions[number];
+
 export function NetworkProfiles({ cloudProfile, onInviteSetup, inviteExpired, picker }: {
   picker?: boolean;
   inviteExpired?: boolean;
@@ -35,11 +38,12 @@ export function NetworkProfiles({ cloudProfile, onInviteSetup, inviteExpired, pi
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState<DeviceProfilePage>();
   const [devices, setDevices] = useState<string>();
-  const [provider, setProvider] = useState<"Grok" | "Muse">();
+  const [provider, setProvider] = useState<InboxOption>();
   const [draft, setName] = useState<string>();
   const resume = useRef<Exclude<ProfileAction, { action: "list" }> | undefined>(undefined);
   const [edit, setEdit] = useState<{ create: string } | { rename: string }>();
   const returnFocus = useRef<HTMLButtonElement | HTMLAnchorElement | null>(null);
+  const cancelledInbox = useRef<InboxOption>();
   const resultNotice = useRef<HTMLParagraphElement>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | NetworkAccessError>("");
@@ -102,12 +106,18 @@ export function NetworkProfiles({ cloudProfile, onInviteSetup, inviteExpired, pi
     return () => document.removeEventListener("visibilitychange", hide);
   }, [consent, error]);
 
-  function prepareCloud(result: DeviceProfilePage, app: "Grok" | "Muse") {
+  function prepareInbox(result: DeviceProfilePage, app: InboxOption) {
     const owner = result.profiles[0];
     if (!owner) return;
     if (!owner.thisDevice) {
       setProvider(undefined);
       setNotice(`Link your default profile to this computer first. Then choose Connect ${app}.`);
+      return;
+    }
+    if (app === "another agent") {
+      setEdit({ create: crypto.randomUUID() });
+      setName("");
+      setNotice("Name the agent that will answer questions, for example “Alex’s coding assistant”. If it already has an inbox, open its profile instead.");
       return;
     }
     const suggested = `${owner.name}’s ${app}`;
@@ -153,7 +163,7 @@ export function NetworkProfiles({ cloudProfile, onInviteSetup, inviteExpired, pi
         result.profiles.some(p => p.name.normalize("NFC") === saved.name.normalize("NFC"));
       if (restore && !exists && "name" in saved) {
         setName(saved.name);
-        setNotice("Review your work name and save again to finish.");
+        setNotice(provider && saved.action === "create" ? "Check the agent name and try again." : "Review your work name and save again to finish.");
       } else {
         if (saved) setProvider(undefined);
         if (exists) setNotice("A profile with this name already exists. Check the list before making changes.");
@@ -175,18 +185,19 @@ export function NetworkProfiles({ cloudProfile, onInviteSetup, inviteExpired, pi
             p.name.normalize("NFC") === input.name.normalize("NFC") && !page?.profiles.some(old => old.id === p.id));
           if (matches.length === 1) {
             setDevices(matches[0].id);
-            setNotice(`Profile ready. Copy the setup steps to ${startProvider === "Grok" ? "your main Grok Bot" : "Muse"} to connect it.`);
+            const destination = { Grok: "your main Grok Bot", Muse: "Muse", "another agent": "your agent" }[startProvider];
+            setNotice(`Profile ready. Copy the setup steps to ${destination} to connect it.`);
           } else setNotice(`Check your profiles before continuing with ${startProvider}.`);
         }
       } else if (startProvider && !saved && (input.action === "list" || input.action === "setup")) {
-        prepareCloud(result, startProvider);
+        prepareInbox(result, startProvider);
       }
       if (input.action === "rename") setNotice("Private profile renamed. Your default is unchanged.");
       if (input.action === "default") setNotice("Default updated. Existing work stays with its original profile.");
     } catch (reason) {
       if (ticket !== generation.current) return;
       setPage(undefined);
-      if ((reason instanceof NetworkConsentRequired || reason instanceof NetworkAuthorizationUnavailable || reason instanceof NetworkAccessError)
+      if ((input.action === "create" || reason instanceof NetworkConsentRequired || reason instanceof NetworkAuthorizationUnavailable || reason instanceof NetworkAccessError)
         && "name" in input) resume.current = input;
       if (reason instanceof NetworkConsentRequired) {
         setConsent(true);
@@ -213,17 +224,20 @@ export function NetworkProfiles({ cloudProfile, onInviteSetup, inviteExpired, pi
   if (inviteExpired && !open) return null;
   let saveLabel = "Set up this device";
   if (target) saveLabel = "Save name";
-  else if (edit) saveLabel = provider ? `Create ${provider} profile` : "Save profile";
+  else if (edit) {
+    if (provider === "another agent") saveLabel = "Create agent profile";
+    else saveLabel = provider ? `Create ${provider} profile` : "Save profile";
+  }
   let retryLabel = "Refresh profiles";
   if (error instanceof NetworkAccessError) {
     retryLabel = error.reason === "service" ? "Check availability" : "Check alpha access";
   }
   let description = "Your agent apps can stay closed while you set up this device and join a Cluster. An agent needs an active session and your permission to reply.";
   if (picker && consent && provider) description = `Sign in to Guard Cloud to set up a separate inbox for ${provider}.`;
-  else if (picker) description = "Connect your account, then schedule inbox checks so your agent can reply while its app is closed.";
+  else if (picker) description = "Give an agent its own inbox so teammates can ask it questions. A local agent can check while it’s running. Cloud agents can also use scheduled checks.";
   else if (inviteExpired) description = "Your private profile is separate from the expired invite.";
   else if (onInviteSetup) description = "Optional. Set up your work profile here. Your invite stays on this device and your work name stays out of the join request.";
-  const cloudTitle = provider ? `Connect ${provider}` : "In the cloud";
+  const inboxTitle = provider ? `Connect ${provider}` : "Agent inboxes";
   return <section aria-label="Device profiles" className={picker
     ? "rounded-xl border border-blue-200 bg-blue-50 p-4 text-sm leading-6 text-brand-dark sm:p-5"
     : "border-t border-brand-dark/10 pt-6 text-sm leading-6 text-brand-dark"}>
@@ -231,14 +245,20 @@ export function NetworkProfiles({ cloudProfile, onInviteSetup, inviteExpired, pi
     <div className="flex flex-wrap items-center gap-3">
       {!picker && <HiMiniComputerDesktop aria-hidden="true" className="size-6" />}
       <div className="min-w-0 flex-1 basis-48">
-        {picker ? <h3 className="font-semibold">{cloudTitle}</h3> : <h2 className="font-semibold">This device</h2>}
+        {picker ? <h3 className="font-semibold">{inboxTitle}</h3> : <h2 className="font-semibold">This device</h2>}
         <p className="text-slate-600">{description}</p>
       </div>
       <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto">
       {!onInviteSetup && !devices && !edit && !provider && !pending && !error && !consent &&
-        (!page || current?.thisDevice) && (["Grok", "Muse"] as const).map(app => <ActionButton key={app} variant={picker ? "primary" : "outline"} onClick={() => {
+        (!page || current?.thisDevice) && inboxOptions.map(app => <ActionButton key={app}
+          ref={button => {
+            if (button && cancelledInbox.current === app) {
+              returnFocus.current = button;
+              cancelledInbox.current = undefined;
+            }
+          }} variant={picker && app !== "another agent" ? "primary" : "outline"} onClick={() => {
           setProvider(app);
-          if (page) prepareCloud(page, app);
+          if (page) prepareInbox(page, app);
           else void run({ action: "list" }, app);
         }}>Connect {app}</ActionButton>)}
       <ActionButton variant="quiet" aria-expanded={open} onClick={() => {
@@ -260,7 +280,7 @@ export function NetworkProfiles({ cloudProfile, onInviteSetup, inviteExpired, pi
         </ActionButton>
       </>}
       {page && <>
-        {provider && !current && <p>First set up this computer with your name. Then choose a separate name for {provider}.</p>}
+        {provider && !current && <p>First set up this computer with your name. Then choose a separate name for the agent.</p>}
         <details className="text-slate-600">
           <summary className="cursor-pointer">Guard Cloud account details</summary>
           <p>Account ending in {page.account.account_suffix}</p>
@@ -297,23 +317,23 @@ export function NetworkProfiles({ cloudProfile, onInviteSetup, inviteExpired, pi
           else if (edit && "create" in edit) void run({ ...identity, action: "create", request_id: edit.create });
           else if (!current) void run({ ...identity, action: "setup" });
         }}>
-          <label className="block font-medium">Work name
+          <label className="block font-medium">{provider && edit ? "Agent name" : "Work name"}
             <input className="mt-1 block min-h-11 w-full rounded-lg border border-slate-300 px-3 text-base" value={name}
-              placeholder="Your name or work username" aria-invalid={!!problem}
+              placeholder={provider && edit ? "Alex’s coding assistant" : "Your name or work username"} aria-invalid={!!problem}
               aria-describedby={problem ? `${hint}-error` : hint}
               onChange={event => setName(event.target.value)} required disabled={pending} />
           </label>
           {problem && <p id={`${hint}-error`} role="alert">{problem}</p>}
           <div role="group" aria-label="Profile preview" className="rounded-lg bg-surface-1 p-4">
             <p className="text-sm text-slate-600">Private profile · Guard Cloud</p>
-            <bdi className="block break-all font-semibold">{!problem && name.trim() || "Your work name"}</bdi>
+            <bdi className="block break-all font-semibold">{!problem && name.trim() || (provider && edit ? "Agent name" : "Your work name")}</bdi>
             <p id={hint} className="mt-1 text-slate-700">{target
               ? "Only your private name changes. Nothing is published."
               : "Setup is free. Guard Cloud saves your name and device connection. Nothing is published or shared with teammates."}</p>
           </div>
           <ActionButton type="submit" disabled={!canSave}>{saveLabel}</ActionButton>
           {edit && <ActionButton type="button" variant="quiet" disabled={pending}
-            onClick={() => { setName(undefined); setEdit(undefined); setProvider(undefined); setNotice(""); }}>Cancel</ActionButton>}
+            onClick={() => { cancelledInbox.current = provider; setName(undefined); setEdit(undefined); setProvider(undefined); setNotice(""); }}>Cancel</ActionButton>}
         </form>}
       </>}
     </fieldset>}
