@@ -107,6 +107,22 @@ def test_resident_matches_the_recorded_expectations_for_every_bundled_package(
     assert not mismatches, mismatches[:5]
 
 
+def test_opendesign_requires_local_enablement_for_review() -> None:
+    catalog_id = "command.mcp-opendesign-mcp"
+    payload = json.loads((_MCP_SOURCES / "mcp.opendesign-mcp.json").read_text(encoding="utf-8"))
+    identity = _identity("npx", payload["launch"]["package"])
+    decide = extension_driver.apply_contributed_mcp_decision
+    cloud = _AuthorityStore((_layer(ControlLayerKind.SIGNED_CLOUD, catalog_id, ControlState.ENABLED),))
+    local = _AuthorityStore((_layer(ControlLayerKind.LOCAL_ADMIN, catalog_id, ControlState.ENABLED),))
+    disabled = _AuthorityStore((_layer(ControlLayerKind.LOCAL_ADMIN, catalog_id, ControlState.DISABLED),))
+    for tool in ("search_components", "match_parts", "show_components", "unlisted_tool"):
+        call = _artifact(identity, tool)
+        for store in (_AuthorityStore(), cloud, disabled):
+            assert decide(store, call, "allow") is None
+        assert decide(local, call, "allow")[:2] == ("review", "catalog-mcp-extension")
+        assert decide(local, call, "block") is None
+
+
 def test_reasonboard_unlisted_tools_require_review_only_after_local_enablement() -> None:
     catalog_id = "command.mcp-reasonboard"
     identity = _identity("npx", "reasonboard")
