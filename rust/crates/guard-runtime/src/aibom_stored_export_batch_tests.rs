@@ -98,3 +98,87 @@ fn refuses_extraneous_fields_and_unbound_caller_context() {
         Err(StoredExportError::InventoryPageInvalid)
     ));
 }
+
+fn fixture(home: &Path, rows: Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema": BATCH_SCHEMA,
+        "cwd": home, "report_home": home, "user_home": home,
+        "python_minor": 14, "snapshot_items": [], "rows": rows,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn complete_rows_preserve_order_and_are_bound_to_exact_request() {
+    let home = tempfile::tempdir().unwrap();
+    let raw = fixture(
+        home.path(),
+        json!([
+            {"artifact_id":"first","harness":"sample","artifact_type":"plugin","payload":"plain"},
+            {"artifact_id":"second","harness":"sample","artifact_type":"plugin","payload":"β"}
+        ]),
+    );
+    let altered = fixture(
+        home.path(),
+        json!([
+            {"artifact_id":"second","harness":"sample","artifact_type":"plugin","payload":"β"},
+            {"artifact_id":"first","harness":"sample","artifact_type":"plugin","payload":"plain"}
+        ]),
+    );
+    let batch = Batch::prepare(&raw).unwrap();
+    assert_eq!(batch.requests().count(), 0);
+    assert_ne!(
+        batch.binding(&raw).unwrap(),
+        Batch::prepare(&altered).unwrap().binding(&altered).unwrap()
+    );
+    let rows = batch.finish([]).unwrap();
+    assert_eq!(rows[0]["artifact_id"], "first");
+    assert_eq!(rows[1]["artifact_id"], "second");
+    assert_eq!(rows[1]["payload"], "β");
+}
+
+#[test]
+fn row_count_limit_is_explicit() {
+    let home = tempfile::tempdir().unwrap();
+    let row = json!({"artifact_id":"fixture","harness":"sample","artifact_type":"plugin"});
+    let good = fixture(home.path(), json!(vec![row.clone(); MAX_ROWS]));
+    let bad = fixture(home.path(), json!(vec![row; MAX_ROWS + 1]));
+    assert_eq!(
+        Batch::prepare(&good).unwrap().finish([]).unwrap().len(),
+        MAX_ROWS
+    );
+    assert!(Batch::prepare(&bad).is_err());
+}
+
+#[test]
+fn missing_duplicate_and_foreign_local_evidence_refuse_the_whole_batch() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("notes.md");
+    std::fs::write(&path, "Synthetic").unwrap();
+    let raw = fixture(
+        home.path(),
+        json!([
+            {"artifact_id":"plugin","harness":"sample","artifact_type":"plugin"},
+            {"artifact_id":"skill","harness":"sample","artifact_name":"Notes","artifact_type":"skill_file","config_path":path,"present":true}
+        ]),
+    );
+    let batch = Batch::prepare(&raw).unwrap();
+    assert_eq!(batch.requests().map(|(i, _)| i).collect::<Vec<_>>(), [1]);
+    assert!(batch.finish([]).is_err());
+    let evidence = r#"{"versionInfo":{"label":"local","api_key":"synthetic-private"}}"#.to_string();
+    assert!(Batch::prepare(&raw)
+        .unwrap()
+        .finish([(1, evidence.clone()), (1, evidence.clone())])
+        .is_err());
+    assert!(Batch::prepare(&raw)
+        .unwrap()
+        .finish([(0, evidence.clone()), (1, evidence.clone())])
+        .is_err());
+    let rows = Batch::prepare(&raw)
+        .unwrap()
+        .finish([(1, evidence)])
+        .unwrap();
+    assert_eq!(rows[1]["versionInfo"]["label"], "local");
+    assert_eq!(rows[1]["versionInfo"]["api_key"], "[REDACTED]");
+    assert_eq!(rows[1]["config_path"], "{home}/notes.md");
+}

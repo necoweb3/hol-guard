@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -20,7 +21,9 @@ _GENERATED = "2030-01-01T00:00:00Z"
 def test_public_aibom_follows_actual_inventory_pages_and_rejects_a_late_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    if not runtime_offers("native-aibom-stored-export-v1"):
+    if not runtime_offers("native-aibom-stored-export-v2", allow_bundled_helper=True):
+        if os.environ.get("HOL_GUARD_NATIVE_REGRESSION") == "1":
+            pytest.fail("matching native stored export runtime required")
         pytest.skip("matching native stored export runtime is not installed")
 
     home = tmp_path / "home"
@@ -66,14 +69,12 @@ def test_public_aibom_follows_actual_inventory_pages_and_rejects_a_late_failure(
         dispatches.append(str(action["kind"]))
         return real_answer(action)
 
-    def no_legacy(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("page handling should not reread or use the legacy exporter")
-
     monkeypatch.setattr(GuardStore, "_native_store_call", observe)
     monkeypatch.setattr(aibom_cli, "collect_aibom_snapshots", lambda *_args, **_kwargs: ())
     monkeypatch.setattr(aibom_cli, "_resolve_trust_attestation_context", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(native_aibom_stored_export, "_answer", answer)
-    monkeypatch.setattr(aibom_cli, "_artifact_rows_from_store", no_legacy)
+    assert not hasattr(aibom_cli, "_artifact_rows_from_store")
+    monkeypatch.setattr(native_aibom_stored_export, "_BATCH_BYTES", 1024 * 1024)
     argv = ["guard", "aibom", "export", "--home", str(home), "--guard-home", str(guard_home), "--format", "json"]
     assert main(argv) == 0
     output = json.loads(capsys.readouterr().out)
@@ -89,3 +90,24 @@ def test_public_aibom_follows_actual_inventory_pages_and_rejects_a_late_failure(
     assert output == {"error": "native_aibom_stored_export_unavailable"}
     assert len(calls) == 2 and "after" not in calls[0] and "after" in calls[1]
     assert not dispatches
+
+
+def test_inventory_native_unavailable_returns_error_without_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from codex_plugin_scanner.guard.runtime import fleet_posture
+
+    home = tmp_path / "home"
+    home.mkdir()
+    guard_home = tmp_path / "guard"
+    monkeypatch.setattr(aibom_cli, "collect_aibom_snapshots", lambda *_args, **_kwargs: ())
+    monkeypatch.setattr(aibom_cli, "_resolve_trust_attestation_context", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(native_aibom_stored_export, "runtime_offers", lambda *_args, **_kwargs: False)
+
+    def no_sync(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("an incomplete native inventory must not request a sync")
+
+    monkeypatch.setattr(fleet_posture, "request_full_inventory", no_sync)
+    argv = ["guard", "inventory", "--home", str(home), "--guard-home", str(guard_home), "--json", "--sync"]
+    assert main(argv) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "native_aibom_stored_export_unavailable"}

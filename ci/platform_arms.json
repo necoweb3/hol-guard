@@ -1795,12 +1795,44 @@
    "body": "64bcd9c10c5c"
   },
   {
-   "verdict": "windows-unsupported",
-   "note": "The CLI retains its existing Windows path expansion for named profiles before dispatch. A direct native request fails closed instead of guessing another user's home. Bare ~ uses the caller's bound home.",
+   "verdict": "other-platform",
+   "note": "Outside Unix and Windows: canonicalize only an existing target; unresolved paths return unavailable, not an admitted path. Supported Windows uses its separate canonicalize and verbatim path arm.",
+   "file": "rust/crates/guard-runtime/src/aibom_stored_path_resolve.rs",
+   "item": "fn resolve(path: &Path) -> Option<PathBuf>",
+   "cfg": "not(any(unix, windows))",
+   "body": "02b8b07790d0"
+  },
+  {
+   "verdict": "other-platform",
+   "note": "Outside Unix and Windows: only valid Unicode scalar sequences become paths; unrepresentable surrogates return None. Windows uses explicit lossless UTF-16 units.",
+   "file": "rust/crates/guard-runtime/src/aibom_stored_scalar_codec.rs",
+   "item": "fn filesystem_path -- non-Unix block",
+   "cfg": "not(any(unix, windows))",
+   "body": "d0d64db6734f"
+  },
+  {
+   "verdict": "other-platform",
+   "note": "Outside Unix and Windows: refuse non-Unicode native paths instead of replacing bytes. Windows path serialization uses UTF-16, including unpaired surrogate representation.",
+   "file": "rust/crates/guard-runtime/src/aibom_stored_scalar_codec.rs",
+   "item": "fn encoded_path -- non-Unix block",
+   "cfg": "not(any(unix, windows))",
+   "body": "048b8afbd9a4"
+  },
+  {
+   "verdict": "windows-equivalent",
+   "note": "Windows uses the supplied profile and username, including CPython case-sensitive named-home checks; no Unix uid lookup and no fabricated path. Mixed-case native fixture and Windows installed export checks must pass.",
    "file": "rust/crates/guard-runtime/src/aibom_stored_skill_path.rs",
-   "item": "fn named_home(_name: &str) -> Option<PathBuf>",
+   "item": "fn expand -- non-Unix block",
    "cfg": "not(unix)",
-   "body": "cda7a86085f5"
+   "body": "115be213d8c4"
+  },
+  {
+   "verdict": "other-platform",
+   "note": "Outside Unix and Windows: no supported named-home lookup; refuse rather than fabricate a directory. Both supported OS families use dedicated path handling.",
+   "file": "rust/crates/guard-runtime/src/aibom_stored_skill_path.rs",
+   "item": "fn named_home(_: &str, _: Option<&Path>, _: Option<&str>) -> Option<PathBuf>",
+   "cfg": "not(any(unix, windows))",
+   "body": "ddda54e0a200"
   },
   {
    "file": "rust/crates/guard-runtime/src/approval_enrollment.rs",

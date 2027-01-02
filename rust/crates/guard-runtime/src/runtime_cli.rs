@@ -1071,10 +1071,9 @@ pub(super) fn run() -> Result<(), String> {
             write_json(&crate::scanner_ecosystem::answer(&read_stdin_bounded()?))
         }
         [command, flag]
-            if command == crate::aibom_stored_export_wire::COMMAND && flag == "--stdin" =>
+            if crate::aibom_stored_export_wire::is_command(command) && flag == "--stdin" =>
         {
-            let bytes = read_stdin_bounded()?;
-            write_json(&crate::aibom_stored_export_wire::answer(&bytes))
+            write_json(&crate::aibom_stored_export_wire::read_command(command, std::io::stdin().lock())?)
         }
         [command, flag] if command == guard_plugin_kit::COMMAND && flag == "--stdin" => {
             let bytes = read_stdin_bounded()?;

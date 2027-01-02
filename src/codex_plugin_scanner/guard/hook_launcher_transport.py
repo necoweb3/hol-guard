@@ -218,7 +218,7 @@ def exchange_launch(
     if (
         isinstance(command, list)
         and len(command) == 3
-        and command[1] in ("scanner-security-file", "scanner-report-render-large")
+        and command[1] in ("scanner-security-file", "scanner-report-render-large", "aibom-stored-export-large")
         and command[2] == "--stdin"
     ):
         source = frame.get("input_text")

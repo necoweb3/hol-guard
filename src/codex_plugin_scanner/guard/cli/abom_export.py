@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable, Iterator, Mapping
 from typing import TYPE_CHECKING, cast
 
-from ..native_runtime import _run_native_process, native_runtime_status
+from ..mdm.runtime_request import runtime_answer
 
 if TYPE_CHECKING:
     from ..store import GuardStore
@@ -52,13 +52,6 @@ def _batches(inventory: list[dict[str, object]]) -> Iterator[list[list[object]]]
 
 def build_abom_payload(store: GuardStore, *, now: Callable[[], str]) -> dict[str, object]:
     inventory = store.list_inventory()
-    runtime = native_runtime_status()
-    identity, capabilities = runtime.identity, runtime.capabilities
-    if not runtime.available or not runtime.compatible or identity is None or capabilities is None:
-        raise ValueError(_INVALID)
-    if _FEATURE not in capabilities.features:
-        return _legacy_payload(inventory, now=now)
-
     verdicts: list[str] = []
     fragments: list[str] = []
     for batch in _batches(inventory):
@@ -66,12 +59,15 @@ def build_abom_payload(store: GuardStore, *, now: Callable[[], str]) -> dict[str
         request = _wire({"schema": _FEATURE, "header": header, "rows": batch})
         if len(request) >= _FRAME_BYTES:
             raise ValueError(_INVALID)
-        output = _run_native_process(
-            identity.path,
-            (_OPERATION, "--stdin"),
-            input_text=request.decode("utf-8"),
+        output = runtime_answer(
+            _FEATURE,
+            _OPERATION,
+            request.decode("utf-8"),
             timeout_seconds=10.0,
             output_limit=_FRAME_BYTES,
+            bounded_input=True,
+            allow_bundled_helper=True,
+            reject_duplicate_reply_keys=True,
         )
         rendered, batch_verdicts = _bound_reply(output, request, len(batch), header=header)
         fragments.append(rendered)
@@ -87,14 +83,11 @@ def build_abom_payload(store: GuardStore, *, now: Callable[[], str]) -> dict[str
     }
 
 
-def _bound_reply(output: str | None, request: bytes, expected_count: int, *, header: bool) -> tuple[str, list[str]]:
-    try:
-        payload: object = json.loads(output or "")
-    except (ValueError, RecursionError):
-        raise ValueError(_INVALID) from None
-    if not isinstance(payload, Mapping):
+def _bound_reply(
+    reply: Mapping[str, object] | None, request: bytes, expected_count: int, *, header: bool
+) -> tuple[str, list[str]]:
+    if reply is None:
         raise ValueError(_INVALID)
-    reply = cast(Mapping[str, object], payload)
     count, verdicts, markdown = reply.get("row_count"), reply.get("verdicts"), reply.get("markdown")
     if (
         reply.keys() != {"schema", "request_sha256", "row_count", "verdicts", "markdown"}
@@ -111,27 +104,3 @@ def _bound_reply(output: str | None, request: bytes, expected_count: int, *, hea
     ):
         raise ValueError(_INVALID)
     return markdown, cast(list[str], verdicts)
-
-
-def _legacy_payload(inventory: list[dict[str, object]], *, now: Callable[[], str]) -> dict[str, object]:
-    artifacts = []
-    markdown_lines = [
-        "# HOL Guard ABOM",
-        "",
-        "| Artifact | Harness | Type | Scope | Verdict | Present | Last changed |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
-    ]
-    for item in inventory:
-        trust_verdict = str(item.get("last_policy_action") or "unknown")
-        artifacts.append({**item, "trust_verdict": trust_verdict})
-        markdown_lines.append(
-            "| "
-            f"{item['artifact_name']} | {item['harness']} | {item['artifact_type']} | {item['source_scope']} | "
-            f"{trust_verdict} | {'yes' if item['present'] else 'no'} | {item.get('last_changed_at') or 'never'} |"
-        )
-    return {
-        "generated_at": now(),
-        "artifact_count": len(artifacts),
-        "artifacts": artifacts,
-        "markdown": "\n".join(markdown_lines) + "\n",
-    }

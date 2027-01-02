@@ -2,10 +2,10 @@ import json
 from pathlib import Path
 
 from codex_plugin_scanner.guard import aibom_cli as aibom_cli_module
-from codex_plugin_scanner.guard.aibom_cli import _artifact_rows_from_store
 from codex_plugin_scanner.guard.harness_context import HarnessContext
 from codex_plugin_scanner.guard.inventory_contract import inventory_snapshot_from_detection
 from codex_plugin_scanner.guard.models import GuardArtifact, HarnessDetection
+from codex_plugin_scanner.guard.native_aibom_stored_export import project_stored_export
 
 
 class _FakeInventoryStore:
@@ -154,7 +154,7 @@ def test_aibom_export_adds_parent_skill_trust_to_store_only_skill_files(tmp_path
         ]
     )
 
-    rows = _artifact_rows_from_store(
+    rows = project_stored_export(
         store,
         (),
         context=HarnessContext(home_dir=tmp_path, workspace_dir=tmp_path, guard_home=tmp_path / ".guard"),
@@ -188,7 +188,7 @@ def test_aibom_export_adds_trust_to_readme_marked_store_only_skill_files(tmp_pat
         ]
     )
 
-    rows = _artifact_rows_from_store(
+    rows = project_stored_export(
         store,
         (),
         context=HarnessContext(home_dir=tmp_path, workspace_dir=tmp_path, guard_home=tmp_path / ".guard"),
@@ -222,7 +222,7 @@ def test_aibom_export_does_not_use_unrelated_skills_ancestor_as_skill_root(tmp_p
         ]
     )
 
-    rows = _artifact_rows_from_store(
+    rows = project_stored_export(
         store,
         (),
         context=HarnessContext(home_dir=tmp_path, workspace_dir=tmp_path, guard_home=tmp_path / ".guard"),
@@ -249,7 +249,7 @@ def test_aibom_export_marks_missing_store_only_skill_files_not_present(tmp_path:
         ]
     )
 
-    rows = _artifact_rows_from_store(
+    rows = project_stored_export(
         store,
         (),
         context=HarnessContext(home_dir=tmp_path, workspace_dir=tmp_path, guard_home=tmp_path / ".guard"),

@@ -91,17 +91,36 @@ impl StoredSkillTrustWork {
 
 /// Prepare an already-authorized stored row. Existing snapshot metadata wins;
 /// an absent stored-only skill is reported as absent.
+pub fn stored_export_identity(item: &Map<String, Value>) -> (String, String) {
+    (
+        string_or(item, "harness", ""),
+        string_or(item, "artifact_id", ""),
+    )
+}
+
 pub fn prepare_stored_export_row(
     item: &Map<String, Value>,
     metadata_by_artifact: &ArtifactMetadataIndex,
     deps: &ReportingDeps<'_>,
     context: &HarnessContext,
 ) -> Result<StoredExportRowPlan, StoredExportError> {
+    prepare_stored_row(item, metadata_by_artifact, deps, context, true)
+}
+
+pub fn prepare_stored_row(
+    item: &Map<String, Value>,
+    metadata_by_artifact: &ArtifactMetadataIndex,
+    deps: &ReportingDeps<'_>,
+    context: &HarnessContext,
+    include_trust_verdict: bool,
+) -> Result<StoredExportRowPlan, StoredExportError> {
     let trust_verdict = string_or(item, "last_policy_action", "unknown");
     let harness = string_or(item, "harness", "");
     let artifact_id = string_or(item, "artifact_id", "");
     let mut row = _redact_inventory_store_item(item, deps, &context.home_dir);
-    row.insert("trust_verdict".into(), json!(trust_verdict));
+    if include_trust_verdict {
+        row.insert("trust_verdict".into(), json!(trust_verdict));
+    }
     let observation = if item.get("artifact_type").and_then(Value::as_str) == Some("skill_file") {
         deps.api
             .observe_stored_skill_path(item.get("config_path"), context)?

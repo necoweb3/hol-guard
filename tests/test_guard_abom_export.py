@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from codex_plugin_scanner.cli import main
+from codex_plugin_scanner.guard import native_runtime
 from codex_plugin_scanner.guard.cli import abom_export
 from codex_plugin_scanner.guard.models import GuardArtifact
 from codex_plugin_scanner.guard.store import GuardStore
@@ -48,7 +49,7 @@ def test_public_packaged_route_preserves_existing_forms(
 ) -> None:
     home = tmp_path / "guard"
     _seed(home)
-    status = abom_export.native_runtime_status()
+    status = native_runtime.native_runtime_status()
     assert status.capabilities is not None
     older = replace(
         status,
@@ -57,16 +58,13 @@ def test_public_packaged_route_preserves_existing_forms(
         ),
     )
     for options in ((), ("--format", "markdown"), ("--format", "json"), ("--format", "markdown", "--json")):
-        monkeypatch.setattr(abom_export, "native_runtime_status", lambda: older)
-        assert _run(home, *options) == 0
-        past = capsys.readouterr().out
-        monkeypatch.setattr(abom_export, "native_runtime_status", lambda: status)
-        if _FEATURE in status.capabilities.features:
-            with monkeypatch.context() as current:
-                current.setattr(abom_export, "_legacy_payload", lambda *_a, **_k: pytest.fail("modern fallback"))
-                assert _run(home, *options) == 0
-        else:
+        with monkeypatch.context() as old:
+            old.setattr(native_runtime, "native_runtime_status", lambda **_kwargs: older)
+            old.setattr(native_runtime, "native_bundled_helper_status", lambda **_kwargs: status)
             assert _run(home, *options) == 0
+        past = capsys.readouterr().out
+        assert not hasattr(abom_export, "_legacy_payload")
+        assert _run(home, *options) == 0
         following = capsys.readouterr().out
         if past.startswith("{"):
             expected, actual = json.loads(past), json.loads(following)
@@ -89,12 +87,6 @@ def test_public_export_withholds_all_output_and_has_no_capable_fallback(
     _seed(home)
     store_calls: list[dict[str, object]] = []
     frames: list[dict[str, object]] = []
-    status = abom_export.native_runtime_status()
-    identity, capability = status.identity, status.capabilities
-    assert identity is not None and capability is not None
-    capable = replace(status, capabilities=replace(capability, features=tuple({*capability.features, _FEATURE})))
-    monkeypatch.setattr(abom_export, "native_runtime_status", lambda: capable)
-
     original = GuardStore._native_store_call
     inventory = GuardStore(home).list_inventory()
 
@@ -110,30 +102,29 @@ def test_public_export_withholds_all_output_and_has_no_capable_fallback(
             raise ValueError("synthetic_inventory_unavailable")
         return {"rows": inventory[1:], "next": None}
 
-    def reply(path: Path, argv: tuple[str, ...], *, input_text: str, **kwargs: object) -> str | None:
-        assert path == identity.path and argv == ("abom-export-fragment", "--stdin")
+    def reply(feature: str, command: str, input_text: str, **kwargs: object) -> dict[str, object] | None:
+        assert feature == _FEATURE and command == "abom-export-fragment"
+        assert kwargs["allow_bundled_helper"] is True and kwargs["reject_duplicate_reply_keys"] is True
         frame = json.loads(input_text)
         frames.append(frame)
         assert len(frame["rows"]) == 1
         assert str(home) not in input_text
         if len(frames) == 2 and late == "timeout":
             return None
-        return json.dumps(
-            {
-                "schema": "wrong-schema" if len(frames) == 2 and late == "schema" else _FEATURE,
-                "request_sha256": "wrong-digest"
-                if len(frames) == 2 and late == "binding"
-                else hashlib.sha256(input_text.encode()).hexdigest(),
-                "row_count": 1,
-                "verdicts": ["allow"],
-                "markdown": "# HOL Guard ABOM\n\n| synthetic |\n" if frame["header"] else "| synthetic |\n",
-            }
-        )
+        return {
+            "schema": "wrong-schema" if len(frames) == 2 and late == "schema" else _FEATURE,
+            "request_sha256": "wrong-digest"
+            if len(frames) == 2 and late == "binding"
+            else hashlib.sha256(input_text.encode()).hexdigest(),
+            "row_count": 1,
+            "verdicts": ["allow"],
+            "markdown": "# HOL Guard ABOM\n\n| synthetic |\n" if frame["header"] else "| synthetic |\n",
+        }
 
     monkeypatch.setattr(GuardStore, "_native_store_call", inventory_reply)
     monkeypatch.setattr(abom_export, "_BATCH_BYTES", 1)
-    monkeypatch.setattr(abom_export, "_run_native_process", reply)
-    monkeypatch.setattr(abom_export, "_legacy_payload", lambda *_a, **_k: pytest.fail("modern fallback"))
+    monkeypatch.setattr(abom_export, "runtime_answer", reply)
+    assert not hasattr(abom_export, "_legacy_payload")
     if late == "store":
         with pytest.raises(SystemExit) as exit_info:
             _run(home, "--json")

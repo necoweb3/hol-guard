@@ -20,7 +20,7 @@ from typing import TypedDict
 from .codex_hook_launch_runtime import BoundedHookProcessResult, run_isolated_hook_process
 from .group_write_trust import trusted_owner_and_mode as _trusted_owner_and_mode
 from .native_binary_identity import validate_native_binary as _validate_binary
-from .native_runtime_environment import isolated_environment, windows_native_dll_directories
+from .native_runtime_environment import isolated_environment, omit_opaque_home, windows_native_dll_directories
 from .native_runtime_process_cache import (
     forget_process_status,
     process_snapshot,
@@ -366,11 +366,18 @@ def _capabilities_for_identity(
             # would overshoot the request deadline.
             return None
         timeout_seconds = min(timeout_seconds, remaining)
+    # This command describes the binary's compiled features, not the user's
+    # home. Its identity and manifest checks remain unchanged.
+    probe_options: _BoundedDeadlineOptions = {}
+    environment = omit_opaque_home(_isolated_environment_with(()))
+    if environment is not None:
+        probe_options["isolated_environment_snapshot"] = environment
     output = _run_native_process(
         Path(path),
         ("capabilities", "--json"),
         input_text="",
         timeout_seconds=timeout_seconds,
+        **probe_options,
     )
     capabilities = None
     if output is not None:
