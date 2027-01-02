@@ -29,15 +29,20 @@ fn absent(error: &std::io::Error) -> bool {
     )
 }
 
-/// Whether `path` is a GnuPG lock: `pubring.kbx.lock` and `.#lk0x...` are two
-/// names of one file that holds a process number and a host name. Both lie in
-/// one folder, so a lock with a name anywhere else is counted like a key.
+/// Whether `path` is named like a GnuPG lock: `pubring.kbx.lock` and
+/// `.#lk0x...` are two names of one file that holds a process number and a
+/// host name. One left behind by a crash is often renamed, as in
+/// `pubring.db.lock.stale`, or moved to a folder below. The name proves
+/// nothing alone: a lock with a name outside `.gnupg`, or one not named like
+/// a lock, is counted like a key.
 fn gnupg_lock(path: &Path) -> bool {
     path.components().any(|part| part.as_os_str() == ".gnupg")
         && path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with(".#lk") || name.ends_with(".lock"))
+            .is_some_and(|name| {
+                name.starts_with(".#lk") || name.ends_with(".lock") || name.contains(".lock.")
+            })
 }
 
 /// How much one reading may take, shared by every thread that reads.
@@ -81,6 +86,8 @@ pub(crate) struct LinkedCredentials {
     found: HashSet<FileKey>,
     /// Those of `found` that belong to the home folder.
     home: HashSet<FileKey>,
+    /// How many names each GnuPG lock was seen under, and how many it has.
+    locks: HashMap<FileKey, (u64, u64)>,
     /// Some place was too large to read to its end, or could not be read.
     unfinished: bool,
 }
@@ -108,7 +115,12 @@ impl LinkedCredentials {
         // has its own budget, so a crowded store cannot use it up.
         let top = vec![(home.to_path_buf(), 0)];
         found.read(top, &budget(), Some(home), |_| false);
-        let stores = HOME_STORES.iter().map(|store| (home.join(store), 2));
+        // GnuPG's folder is read by itself, so that no name in it is counted
+        // twice when it is a link into another store.
+        let gnupg = vec![(home.join(".gnupg"), 2)];
+        found.read_store(gnupg, &budget(), Some(home), |_| false, true);
+        let others = HOME_STORES.iter().filter(|store| **store != ".gnupg");
+        let stores = others.map(|store| (home.join(store), 2));
         found.read(stores.collect(), &budget(), Some(home), |_| false);
         found.home.clone_from(&found.found);
         found
@@ -154,7 +166,8 @@ impl LinkedCredentials {
         self.unfinished |= other.unfinished;
     }
 
-    /// Adds what each folder lists, down to the depth given beside it.
+    /// Adds what each folder lists, down to the depth given beside it. The
+    /// names of a lock must all lie in one folder.
     fn read(
         &mut self,
         folders: Vec<(PathBuf, usize)>,
@@ -162,14 +175,38 @@ impl LinkedCredentials {
         home_dir: Option<&Path>,
         ordinary: fn(&str) -> bool,
     ) {
+        self.read_store(folders, budget, home_dir, ordinary, false);
+    }
+
+    /// The same, where `whole` lets the names of a lock lie anywhere in what
+    /// is read. Each folder must then be listed only once.
+    fn read_store(
+        &mut self,
+        folders: Vec<(PathBuf, usize)>,
+        budget: &Budget,
+        home_dir: Option<&Path>,
+        ordinary: fn(&str) -> bool,
+        whole: bool,
+    ) {
         let mut pending = std::collections::VecDeque::from(folders);
         while let Some((folder, deeper)) = pending.pop_front() {
-            if !self.list(&folder, deeper, budget, home_dir, ordinary, |found| {
+            let done = self.list(&folder, deeper, budget, home_dir, ordinary, |found| {
                 pending.push_back(found);
-            }) {
-                return;
+            });
+            if !whole {
+                self.settle_locks();
+            }
+            if !done {
+                break;
             }
         }
+        self.settle_locks();
+    }
+
+    /// Counts each lock that has a name where none was seen like a key.
+    fn settle_locks(&mut self) {
+        let elsewhere = self.locks.drain().filter(|(_, (seen, all))| seen < all);
+        self.found.extend(elsewhere.map(|(key, _)| key));
     }
 
     /// Adds what one folder lists and hands on the folders to read below it.
@@ -198,8 +235,6 @@ impl LinkedCredentials {
         // rule can match is passed over without a `stat`.
         let probe = folder.join("x");
         let kept = classify_secret_path(&probe.to_string_lossy(), None, home_dir).is_some();
-        // How many names each lock has here, and how many it has in all.
-        let mut locks: HashMap<FileKey, (u64, u64)> = HashMap::new();
         for entry in listing {
             let Ok(entry) = entry else {
                 self.unfinished = true;
@@ -217,7 +252,8 @@ impl LinkedCredentials {
                 Ok(kind) if !kind.is_dir() && (kept || !ordinary(&name)) => {
                     if let Some((key, links)) = self.add(&entry.path(), home_dir) {
                         // A symbolic link is not one of the file's names.
-                        locks.entry(key).or_insert((0, links)).0 += u64::from(kind.is_file());
+                        let seen = u64::from(kind.is_file());
+                        self.locks.entry(key).or_insert((0, links)).0 += seen;
                     }
                 }
                 Ok(kind) if kind.is_dir() && deeper > 0 && !SKIPPED.contains(&name.as_ref()) => {
@@ -227,8 +263,6 @@ impl LinkedCredentials {
                 Err(_) => self.unfinished = true,
             }
         }
-        let elsewhere = locks.into_iter().filter(|(_, (here, all))| here < all);
-        self.found.extend(elsewhere.map(|(key, _)| key));
         true
     }
 
@@ -323,6 +357,7 @@ fn read_level(
             let done = found.list(folder, *deeper, budget, home_dir, ordinary, |folder| {
                 below.push(folder);
             });
+            found.settle_locks();
             if !done || found.unfinished || !found.is_empty() {
                 return None;
             }
