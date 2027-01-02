@@ -220,6 +220,10 @@ jobs:
           # Pull request alphas stay read-only even though the dispatch ref is main.
           SCCACHE_GHA_RW_MODE: ${{ ((github.event_name == 'push' || inputs.allow_cache_write) && (github.event_name == 'push' || inputs.fast_codegen == true) && github.ref == 'refs/heads/main') && 'READ_WRITE' || 'READ_ONLY' }}
           SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
+          # The sccache server quits after 10 minutes without a new request and does
+          # not count a compile still running. hol-guard-runtime takes longer than
+          # that, so the server quit mid-build and the crate started over. 0 keeps it up.
+          SCCACHE_IDLE_TIMEOUT: '0'
         run: |
           set -euo pipefail
           # Per-crate codegen makes larger binaries that are allowed only in alpha
