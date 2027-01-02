@@ -256,7 +256,7 @@ fn stop_after(seconds: u64) -> Outcome<()> {
 
 /// Whether this sink takes the call `response` answers: a workspace sandbox
 /// started in the workspace itself, which the box runs or Guard's other sink
-/// is handed, or a read-only script that is the whole command.
+/// is handed, or a read-only run that is the whole command.
 pub(crate) fn runs(
     response: &Value,
     original: &Map<String, Value>,
@@ -272,8 +272,8 @@ pub(crate) fn runs(
     !original.contains_key("cwd")
         && Path::new(workspace).is_dir()
         && (boxed_only(receipt).is_some()
-            || (readonly::route(receipt).is_some()
-                && readonly::direct(command, workspace, home).is_some()))
+            || readonly::route(receipt)
+                .is_some_and(|route| readonly::direct(route, command, workspace, home).is_some()))
 }
 
 /// Native authority's answer to `operation`, as Guard's other sink reads it.
