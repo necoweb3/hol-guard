@@ -9,6 +9,7 @@ use guard_command::browser_guard_origin::current_guard_home;
 use rusqlite::params;
 use serde_json::Value;
 
+use super::super::policy_enforcement_mcp_provider::mcp_tool_name;
 use crate::browser_site_deny::call_deny_selectors;
 use crate::hook_direct::saved_decision::review_request::browser::{browser_intent, HookLaunch};
 use crate::local_store_read::{open_read_only_cached, table_exists, STORE_FILE_NAME};
@@ -29,7 +30,7 @@ const BLOCK_SQL: &str = "select exists (select 1 from policy_decisions \
 /// Whether a saved block may cover the browser call in `payload`, or Guard cannot tell. `exact`
 /// also counts a block saved for any single call of the same tool. A server behind Guard's own
 /// relay is left to the relay, which refuses the call instead of asking.
-pub(super) fn blocked_or_unknown(
+pub(in super::super) fn blocked_or_unknown(
     payload: &Value,
     harness: &str,
     event: &str,
@@ -71,12 +72,24 @@ pub(super) fn blocked_or_unknown(
             .iter()
             .map(|page| call_deny_selectors(None, Some(page))),
     );
-    let tool = fields
-        .get("tool_name")
-        .and_then(Value::as_str)
+    // Grok calls every tool through one dispatcher and names it in the arguments, and a payload can
+    // spell the key another way, so a block saved for the tool it runs counts too.
+    let Ok(called) = mcp_tool_name(payload, harness) else {
+        return true;
+    };
+    let called = called
+        .as_deref()
+        .map(|tool| tool.strip_prefix("mcp__").unwrap_or(tool));
+    let given = fields.get("tool_name").and_then(Value::as_str);
+    let mut tools: Vec<&str> = [given, called]
+        .into_iter()
+        .flatten()
         .filter(|tool| !tool.trim().is_empty())
-        .unwrap_or(NOTHING);
-    places.iter().any(|sites| {
+        .collect();
+    if tools.is_empty() {
+        tools.push(NOTHING);
+    }
+    let covered = |sites: &[String], tool: &str| {
         let site = |index: usize| sites.get(index).map_or(NOTHING, String::as_str);
         connection
             .query_row(
@@ -85,7 +98,10 @@ pub(super) fn blocked_or_unknown(
                 |row| row.get(0),
             )
             .unwrap_or(true)
-    })
+    };
+    places
+        .iter()
+        .any(|sites| tools.iter().any(|tool| covered(sites, tool)))
 }
 
 #[cfg(test)]

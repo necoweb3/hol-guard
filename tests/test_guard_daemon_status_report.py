@@ -6,19 +6,19 @@ import io
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
 from ci.guard_daemon_harness import GuardDaemonServer
 from codex_plugin_scanner.cli import main
-from codex_plugin_scanner.guard.cli import daemon_status, daemon_status_legacy
+from codex_plugin_scanner.guard.cli import daemon_status
 from codex_plugin_scanner.guard.cli.render import emit_guard_payload
 from codex_plugin_scanner.guard.native_runtime import native_runtime_status
 from codex_plugin_scanner.guard.redaction import redact_local_path
 from codex_plugin_scanner.guard.store import GuardStore
 from codex_plugin_scanner.version import __version__
+from tests import daemon_status_historical_oracle
 from tests.guard_daemon_state_signing import authenticate_daemon_state, ensure_daemon_discovery_key
 
 _FEATURE = "daemon-status-report-v1"
@@ -32,10 +32,6 @@ def _launch_status(home: Path, *, as_json: bool) -> int:
 def _assert_native_status() -> None:
     status = native_runtime_status()
     assert status.compatible and status.capabilities is not None and _FEATURE in status.capabilities.features
-
-
-def _reject_legacy(*_args: object) -> dict[str, object]:
-    pytest.fail("the matching native daemon-status command must not invoke its compatibility reader")
 
 
 def _write_fixture(home: Path, value: dict[str, object]) -> Path:
@@ -70,7 +66,6 @@ def test_public_status_offline_reports_only_valid_stale_fields(
     home.mkdir()
     if wire_state is not None:
         _ = _write_fixture(home, wire_state)
-    monkeypatch.setattr(daemon_status_legacy, "legacy_daemon_status", _reject_legacy)
 
     def reject_fingerprint() -> dict[str, object]:
         pytest.fail("absent and stale reports do not need the runtime fingerprint")
@@ -133,8 +128,7 @@ def test_public_status_of_owned_localhost_daemon_matches_valid_legacy_report(
     daemon = GuardDaemonServer(GuardStore(home), host="127.0.0.1", port=0, home_dir=user_home)
     try:
         daemon.start()
-        expected = daemon_status_legacy.legacy_daemon_status(home, __version__)
-        monkeypatch.setattr(daemon_status_legacy, "legacy_daemon_status", _reject_legacy)
+        expected = daemon_status_historical_oracle.legacy_daemon_status(home, __version__)
         assert _launch_status(home, as_json=True) == 0
         output = capsys.readouterr().out
         actual = cast(dict[str, object], json.loads(output))
@@ -158,38 +152,20 @@ def test_public_status_of_owned_localhost_daemon_matches_valid_legacy_report(
 
 
 def test_capable_lookup_never_retries_legacy_after_bad_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        daemon_status,
-        "native_runtime_status",
-        lambda: SimpleNamespace(available=True, compatible=True, capabilities=SimpleNamespace(features=(_FEATURE,))),
-    )
-
-    monkeypatch.setattr(daemon_status_legacy, "legacy_daemon_status", _reject_legacy)
 
     def bad_reply(*_args: object, **_kwargs: object) -> dict[str, object]:
         return {"running": True, "auth": "synthetic"}
 
     monkeypatch.setattr(daemon_status, "_daemon_manage", bad_reply)
-    assert daemon_status.daemon_status_payload(tmp_path) == {
-        "running": False,
-        "guard_home": str(tmp_path),
-        "version": __version__,
-        "cli_version": __version__,
-        "daemon_version": None,
-    }
+    with pytest.raises(RuntimeError, match="native report could not be verified"):
+        _ = daemon_status.daemon_status_payload(tmp_path)
 
 
 @pytest.mark.parametrize("fingerprint_ok", [False, True])
 def test_active_status_only_uses_a_native_verified_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fingerprint_ok: bool
 ) -> None:
-    monkeypatch.setattr(
-        daemon_status,
-        "native_runtime_status",
-        lambda: SimpleNamespace(available=True, compatible=True, capabilities=SimpleNamespace(features=(_FEATURE,))),
-    )
-    monkeypatch.setattr(daemon_status_legacy, "legacy_daemon_status", _reject_legacy)
-    observed = {
+    observed: dict[str, object] = {
         "running": True,
         "version": __version__,
         "cli_version": __version__,
@@ -232,14 +208,8 @@ def test_active_status_only_uses_a_native_verified_endpoint(
 def test_optional_enrichment_preserves_valid_process_observation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enrichment: str
 ) -> None:
-    monkeypatch.setattr(
-        daemon_status,
-        "native_runtime_status",
-        lambda: SimpleNamespace(available=True, compatible=True, capabilities=SimpleNamespace(features=(_FEATURE,))),
-    )
-    monkeypatch.setattr(daemon_status_legacy, "legacy_daemon_status", _reject_legacy)
     monkeypatch.setattr(daemon_status, "_current_state", lambda: {"runtime_fingerprint": "fixture"})
-    initial = {
+    initial: dict[str, object] = {
         "running": True,
         "version": "unknown",
         "cli_version": __version__,
@@ -247,8 +217,18 @@ def test_optional_enrichment_preserves_valid_process_observation(
         "pid": 123,
         "port": 6174,
     }
-    stopped = {"running": False, "version": __version__, "cli_version": __version__, "daemon_version": None}
-    replies = iter([initial, {"missing": None, "malformed": {"running": False}, "stopped": stopped}[enrichment]])
+    stopped: dict[str, object] = {
+        "running": False,
+        "version": __version__,
+        "cli_version": __version__,
+        "daemon_version": None,
+    }
+    outcomes: dict[str, dict[str, object] | None] = {
+        "missing": None,
+        "malformed": {"running": False},
+        "stopped": stopped,
+    }
+    replies = iter([initial, outcomes[enrichment]])
 
     def native_reply(*_args: object, **_kwargs: object) -> dict[str, object] | None:
         return next(replies)
@@ -257,3 +237,72 @@ def test_optional_enrichment_preserves_valid_process_observation(
     report = daemon_status.daemon_status_payload(tmp_path)
     assert report == {"guard_home": str(tmp_path), **(stopped if enrichment == "stopped" else initial)}
     assert next(replies, "done") == "done"
+
+
+@pytest.mark.parametrize("helper_compatible", [False, True])
+def test_previous_selected_runtime_uses_only_the_current_report_helper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    helper_compatible: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from codex_plugin_scanner.guard import native_runtime
+
+    previous, helper = tmp_path / "previous", tmp_path / "helper"
+    monkeypatch.setattr(
+        native_runtime,
+        "native_runtime_status",
+        lambda **_: SimpleNamespace(
+            available=True,
+            compatible=True,
+            identity=SimpleNamespace(path=previous),
+            capabilities=SimpleNamespace(features=("daemon-manage-v1",)),
+        ),
+    )
+    monkeypatch.setattr(
+        native_runtime,
+        "native_bundled_helper_status",
+        lambda **_: SimpleNamespace(
+            available=True,
+            compatible=helper_compatible,
+            identity=SimpleNamespace(path=helper),
+            capabilities=SimpleNamespace(features=("daemon-manage-v1", _FEATURE)),
+        ),
+    )
+    calls: list[Path] = []
+    report = {
+        "running": False,
+        "version": __version__,
+        "cli_version": __version__,
+        "daemon_version": None,
+        "last_lifecycle_event": {"kind": "synthetic"},
+    }
+
+    def respond(path, argv, *, input_text, **_kwargs):
+        calls.append(path)
+        assert argv == ("daemon-manage", "--stdin")
+        assert json.loads(input_text)["op"] == "status_report"
+        return json.dumps(report)
+
+    monkeypatch.setattr(native_runtime, "_run_native_process", respond)
+    if helper_compatible:
+        actual = daemon_status.daemon_status_payload(tmp_path)
+        assert actual["running"] is False
+        assert calls == [helper]
+        assert actual["last_lifecycle_event"] == report["last_lifecycle_event"]
+    else:
+        with pytest.raises(RuntimeError, match="native report could not be verified"):
+            _ = daemon_status.daemon_status_payload(tmp_path)
+        assert calls == []
+
+
+def test_public_status_unavailable_does_not_claim_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    monkeypatch.setattr(daemon_status, "_daemon_manage", lambda *_args, **_kwargs: None)
+    code = _launch_status(tmp_path, as_json=True)
+    output = capsys.readouterr()
+    assert code != 0
+    assert "native report could not be verified" in output.err
+    assert not output.out

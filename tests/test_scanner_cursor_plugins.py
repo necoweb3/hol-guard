@@ -7,11 +7,12 @@ from typing import Any
 
 import pytest
 from codex_plugin_scanner.ecosystems.cursor import CursorAdapter
-from codex_plugin_scanner.ecosystems.detect import detect_packages
 from codex_plugin_scanner.ecosystems.registry import resolve_ecosystem
 from codex_plugin_scanner.models import CheckResult, ScanOptions
 from codex_plugin_scanner.reporting import build_json_payload
 from codex_plugin_scanner.scanner import scan_plugin
+
+from codex_plugin_scanner.ecosystems.detect import detect_packages
 
 
 def _write(root: Path, path: str, content: str) -> None:
@@ -212,30 +213,24 @@ def test_cursor_marks_declared_excluded_paths_incomplete(tmp_path: Path, rules: 
     assert any(finding["ruleId"] == "CURSOR_COMPONENTS_UNCHECKED" for finding in report["findings"])
 
 
-def test_cursor_reports_filesystem_inspection_error_as_unchecked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cursor_reports_linked_component_as_unchecked(tmp_path: Path) -> None:
     _write(tmp_path, ".cursor-plugin/plugin.json", '{"name":"forecast","mcpServers":"mcp.json"}')
-    _write(tmp_path, "mcp.json", '{"mcpServers":{}}')
-    original_is_symlink = Path.is_symlink
-
-    def inspect_path(path: Path) -> bool:
-        if path == tmp_path / "mcp.json":
-            raise OSError("Fixture path is unavailable")
-        return original_is_symlink(path)
-
+    _write(tmp_path, "actual.json", '{"mcpServers":{}}')
     adapter = CursorAdapter()
     [candidate] = adapter.detect(tmp_path)
-    monkeypatch.setattr(Path, "is_symlink", inspect_path)
+    try:
+        (tmp_path / "mcp.json").symlink_to(tmp_path / "actual.json")
+    except (NotImplementedError, OSError):
+        pytest.skip("symlinks are not supported in this environment")
     package = adapter.parse(candidate)
     assert package.manifest_parse_error is False
     assert package.metadata["components_incomplete"] == "true"
+    # The native permission-denial test independently injects the original inspection error.
 
 
 def test_cursor_nested_plugins_scan_declared_rules_and_refuse_invalid_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from codex_plugin_scanner.checks import security
 
     _write(
         tmp_path,
@@ -245,15 +240,6 @@ def test_cursor_nested_plugins_scan_declared_rules_and_refuse_invalid_paths(
     _write(tmp_path, "plugins/weather/rules/local.mdc", "Local forecast instructions.")
     seen_rules: list[tuple[str, bool]] = []
 
-    def record_rule(path: Path, content: str, *, declared: bool) -> bool:
-        if path.suffix == ".mdc":
-            seen_rules.append((path.as_posix(), declared))
-        return False
-
-    monkeypatch.setattr(security, "_has_risky_approval_default", record_rule)
-
-    # Native scans carry the same declared instruction-surface flag in the
-    # request instead of invoking the retired current-runtime Python judge.
     from codex_plugin_scanner.checks import security_scan_batch
 
     original_request = security_scan_batch.request_for_file

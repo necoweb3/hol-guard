@@ -16,6 +16,7 @@ from jsonschema import Draft202012Validator
 from codex_plugin_scanner import guard_coverage_bridge as bridge
 from codex_plugin_scanner.cli import main
 from codex_plugin_scanner.guard.mdm import runtime_request
+from tests import guard_coverage_historical_oracle as historical
 
 _FIXTURE = Path(__file__).parent / "fixtures" / "good-plugin"
 
@@ -35,7 +36,7 @@ def test_all_bundled_harness_masks_match_standalone() -> None:
             (harness, tuple(surface for index, surface in enumerate(bridge._NATIVE_SURFACES) if (1 << index) & mask))
             for mask in range(1, 16)
         ]
-        expected = bridge._legacy_projection(selected)
+        expected = historical._legacy_projection(selected)
         assert json.dumps(bridge._project_coverage(selected)) == json.dumps(expected)
 
 
@@ -43,16 +44,20 @@ def test_public_cli_native_matches_legacy_order(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _require_native(bridge._REPORT_FEATURE)
-    original: Callable[..., dict[str, object] | None] = runtime_request.runtime_answer
+    from codex_plugin_scanner import guard_coverage_report
 
-    def without_feature(feature: str, *args: object, **kwargs: object) -> dict[str, object] | None:
-        if feature in (bridge._NATIVE_FEATURE, bridge._REPORT_FEATURE):
+    def expected_presentation(result):
+        selected = historical._build_guard_coverage_bridge_compat(result)
+        if selected is None:
             return None
-        return original(feature, *args, **kwargs)
+        return bridge.CoveragePresentation(
+            selected, historical.guard_coverage_markdown_lines(selected), historical.guard_coverage_text_lines(selected)
+        )
 
     args = ["scan", str(_FIXTURE), "--format", "json"]
     with monkeypatch.context() as old:
-        old.setattr(runtime_request, "runtime_answer", without_feature)
+        old.setattr(historical, "_project_coverage", historical._legacy_projection)
+        old.setattr(guard_coverage_report, "build_presentation", expected_presentation)
         assert main(args) == 0
         compatible = json.dumps(json.loads(capsys.readouterr().out)["guardCoverage"])
 
@@ -96,7 +101,10 @@ def test_cli_selected_failure_withholds_host_claims(
 
     monkeypatch.setattr(runtime_request, "runtime_answer", fail_coverage)
     fallback = "_build_guard_coverage_bridge_compat" if target == bridge._REPORT_FEATURE else "_legacy_projection"
-    monkeypatch.setattr(bridge, fallback, unexpected_legacy)
+    if target == bridge._REPORT_FEATURE:
+        monkeypatch.setattr(bridge, fallback, unexpected_legacy)
+    else:
+        assert not hasattr(bridge, fallback)
     assert main(["scan", str(_FIXTURE), "--format", "json"]) == 0
     output = cast(dict[str, object], json.loads(capsys.readouterr().out))
     if target == bridge._REPORT_FEATURE:

@@ -225,6 +225,7 @@ fn snapshot_from(
         false,
         session_cwd,
         None,
+        None,
     )
     .unwrap();
     super::browser_launch::set_test_home(None);

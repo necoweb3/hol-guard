@@ -15,16 +15,13 @@ values, header values and actor identity are never included.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from pathlib import PurePosixPath, PureWindowsPath
-from typing import Literal, TypedDict
-from urllib.parse import urlsplit
+from typing import Literal, TypedDict, cast
 
+from .native_release_check import release_check, surface, surface_text
 from .plugin_release_sbom import SbomSummary
 from .score_registry import validate_score_dimensions
 
@@ -36,12 +33,7 @@ CLAIM = (
 )
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA_RE = re.compile(r"^[a-f0-9]{40}$")
-_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
-_TEMPLATE_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _SEVERITIES = frozenset({"none", "info", "low", "medium", "high", "critical"})
-_MAX_SERVERS = 50
-_MAX_CODES = 50
-_MAX_TEXT = 200
 
 Visibility = Literal["public", "private"]
 
@@ -127,183 +119,54 @@ class PluginReleaseEvidence:
     score_dimensions: dict[str, dict[str, int | str]] | None = None
 
 
-def _text(value: object, *, limit: int = _MAX_TEXT) -> str | None:
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip()
-    return cleaned[:limit] if cleaned else None
-
-
-def _count(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return 0
-    return value
-
-
 def _validated_score_dimensions(
     score_dimensions: Mapping[str, object] | None,
 ) -> dict[str, dict[str, int | str]] | None:
     return validate_score_dimensions(score_dimensions)
 
 
-_CREDENTIAL = re.compile(r"(?:^|[.@/=])(?:gh[pousr]_|github_pat_|npm_|sk[-_]|xox[baprs]-)", re.I)
-_IDENTIFIER = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,199}")
-_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-
-
-def _command_name(command: str) -> str | None:
-    """The program's file name, so local paths never reach the evidence."""
-
-    name = PureWindowsPath(command).name if "\\" in command else PurePosixPath(command).name
-    return name if _IDENTIFIER.fullmatch(name) and not _CREDENTIAL.search(name) else None
-
-
-_LAUNCHER_SWITCHES = {
-    "npx": {"-y", "--yes", "--no-install"},
-    "bunx": {"--bun", "--no-install"},
-    "uvx": {"--offline", "--isolated", "--no-cache"},
-    "pnpx": set(),
-}
-_PACKAGE_RE = re.compile(r"^(?:@[a-z0-9][a-z0-9._~-]*/)?[A-Za-z0-9][A-Za-z0-9._~-]*(?:(?:@|==)[A-Za-z0-9._+~^-]+)?$")
-
-
-def _package(command: str, args: object) -> str | None:
-    """The package a known launcher (npx, bunx, uvx, pnpx) starts.
-
-    Only a value shaped like a package name is kept, so an argument that
-    carries a token or a path is never copied into the evidence.
-    """
-
-    switches = _LAUNCHER_SWITCHES.get(command.lower().removesuffix(".cmd").removesuffix(".exe"))
-    if switches is None or not isinstance(args, list):
-        return None
-    options = True
-    for arg in args:
-        if not isinstance(arg, str):
-            return None
-        if options and arg in switches:
-            continue
-        if options and arg == "--":
-            options = False
-            continue
-        # An unknown option may consume the next argument as a credential.
-        if len(arg) > _MAX_TEXT or not _PACKAGE_RE.fullmatch(arg) or _CREDENTIAL.search(arg):
-            return None
-        return arg
-    return None
-
-
 def launcher_identity(name: str, server: Mapping[str, object]) -> str | None:
-    """Bind the server to the launcher's package without hashing arbitrary arguments."""
-    command = server.get("command")
-    args = server.get("args")
-    if not isinstance(command, str) or len(command) > _MAX_TEXT or not isinstance(args, list):
-        return None
-    program = _command_name(command.strip())
-    if not program or not (package := _package(program, args[:32])):
-        return None
-    return _launch_digest(name, program.lower(), package)
-
-
-def _launch_digest(*parts: str) -> str:
-    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+    """Bind only declared package coordinates, never arbitrary arguments."""
+    return surface_text("launcher", server, name)
 
 
 def registry_launch_identity(entry: Mapping[str, object]) -> str | None:
-    """Record only package coordinates. A package name cannot establish ownership."""
-    registry, identifier, version = (entry.get(key) for key in ("registryType", "identifier", "version"))
-    if not isinstance(registry, str) or registry not in {"npm", "pypi"}:
-        return None
-    if not isinstance(identifier, str) or len(identifier) > _MAX_TEXT or not _PACKAGE_RE.fullmatch(identifier):
-        return None
-    if not isinstance(version, str) or not _IDENTIFIER.fullmatch(version):
-        return None
-    if _CREDENTIAL.search(identifier) or _CREDENTIAL.search(version):
-        return None
-    return _launch_digest(registry, identifier, version)
+    return surface_text("registry", entry)
 
 
 def server_binding(name: str, entry: Mapping[str, object]) -> str | None:
-    """Keep the relationship between server names and entry points when declarations trade places."""
-    command, args = entry.get("command"), entry.get("args")
-    if isinstance(command, str) and len(command) <= _MAX_TEXT and isinstance(args, list) and args:
-        program = (_command_name(command) or "").lower().removesuffix(".exe")
-        script = args[0]
-        if program in {"python", "python3"}:
-            for script in args[:8]:
-                if not isinstance(script, str) or script not in {"-I", "-B", "-S", "-s", "-E", "-u", "-O"}:
-                    break
-        if not isinstance(script, str) or len(script) > _MAX_TEXT or _CREDENTIAL.search(script):
-            return None
-        if not re.fullmatch(r"(?:\./)?(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)*[a-zA-Z0-9_][a-zA-Z0-9_.-]*", script):
-            return None
-        if (program in {"python", "python3"} and script.endswith(".py")) or (
-            program in {"node", "bun"} and script.endswith((".js", ".cjs", ".mjs", ".ts"))
-        ):
-            return _launch_digest(name, program, script.removeprefix("./"))
-    for key in ("httpUrl", "url", "endpoint"):
-        url = entry.get(key)
-        if isinstance(url, str) and len(url) <= 2048 and (host := public_http_host(url)):
-            parts = urlsplit(url)
-            return _launch_digest(name, parts.scheme, host, str(parts.port or (443 if parts.scheme == "https" else 80)))
-    return None
+    return surface_text("binding", entry, name)
 
 
 def public_http_host(url: object) -> str | None:
-    """Accept an ordinary DNS name without credentials or local suffixes."""
-    if not isinstance(url, str) or "\\" in url or any(c.isspace() or ord(c) < 32 for c in url):
-        return None
-    try:
-        parsed = urlsplit(url)
-        if parsed.scheme not in {"https", "http"} or parsed.username is not None or parsed.port == 0:
-            return None
-        host = (parsed.hostname or "").removesuffix(".")
-    except ValueError:
-        return None
-    if len(host) > _MAX_TEXT or "." not in host or _CREDENTIAL.search(host):
-        return None
-    if host.endswith((".local", ".localhost", ".internal", ".lan", ".corp", ".home", ".arpa", ".onion")):
-        return None
-    labels = host.split(".")
-    if not labels[-1].isalpha() or not all(_DNS_LABEL.fullmatch(label) for label in labels):
-        return None
-    return host
+    return surface_text("host", url)
 
 
-def _env_vars(server: Mapping[str, object]) -> tuple[str, ...]:
-    names: set[str] = set()
-    env = server.get("env")
-    if isinstance(env, Mapping):
-        names.update(value for value in env.values() if isinstance(value, str) and _ENV_NAME_RE.fullmatch(value))
-    headers = server.get("headers")
-    if isinstance(headers, Mapping):
-        for value in headers.values():
-            if isinstance(value, str):
-                names.update(_TEMPLATE_RE.findall(value))
-    # Plugin Kit normalizes env values to source variable names before this step.
-    return tuple(sorted(name for name in names if _ENV_NAME_RE.fullmatch(name) and not _CREDENTIAL.search(name)))
+def _server_surface(value: object) -> McpServerSurface:
+    if (
+        not isinstance(value, dict)
+        or value.keys() != {"name", "transport", "command", "package", "host", "env_vars"}
+        or not isinstance(value["name"], str)
+        or value["transport"] not in ("stdio", "http", "sse")
+        or not isinstance(value["env_vars"], list)
+        or not all(isinstance(name, str) for name in value["env_vars"])
+        or any(
+            value[field] is not None and not isinstance(value[field], str) for field in ("command", "package", "host")
+        )
+    ):
+        raise ValueError("invalid native server surface")
+    return McpServerSurface(
+        value["name"],
+        cast(Literal["stdio", "http", "sse"], value["transport"]),
+        cast(str | None, value["command"]),
+        cast(str | None, value["package"]),
+        cast(str | None, value["host"]),
+        tuple(value["env_vars"]),
+    )
 
 
 def mcp_server_surface(name: str, server: Mapping[str, object]) -> McpServerSurface:
-    raw = server.get("command")
-    command = raw.strip() if isinstance(raw, str) else ""
-    program = _command_name(command) if command else None
-    transport_value = server.get("transport")
-    transport: Literal["stdio", "http", "sse"]
-    if command:
-        transport = "stdio"
-    elif transport_value == "sse":
-        transport = "sse"
-    else:
-        transport = "http"
-    return McpServerSurface(
-        name=name if _IDENTIFIER.fullmatch(name) and not _CREDENTIAL.search(name) else "withheld",
-        transport=transport,
-        command=program,
-        package=_package(program, server.get("args")) if program else None,
-        host=None if command else public_http_host(server.get("url")),
-        env_vars=_env_vars(server),
-    )
+    return _server_surface(surface("server", server, name))
 
 
 def project_plugin_release_public_facts(
@@ -356,41 +219,9 @@ def project_plugin_release_public_facts(
     if observed.tzinfo is None:
         raise ValueError("generated_at must be timezone-aware")
 
-    plugin = check_report.get("plugin")
-    plugin = plugin if isinstance(plugin, Mapping) else {}
-    summary = check_report.get("summary")
-    summary = summary if isinstance(summary, Mapping) else {}
-    diagnostics = check_report.get("diagnostics")
-    codes = sorted(
-        {
-            code
-            for item in (diagnostics if isinstance(diagnostics, Sequence) else ())
-            if isinstance(item, Mapping) and isinstance(code := item.get("code"), str) and code
-        }
-    )[:_MAX_CODES]
-    runtimes_value = check_report.get("runtimes")
-    runtimes = tuple(
-        sorted(
-            (
-                RuntimeSupport(runtime=runtime[:64], supported=item.get("supported") is True)
-                for item in (runtimes_value if isinstance(runtimes_value, Sequence) else ())
-                if isinstance(item, Mapping) and isinstance(runtime := item.get("runtime"), str)
-            ),
-            key=lambda support: support.runtime,
-        )
-    )
-    servers_value = plugin.get("mcp_servers")
-    servers = tuple(
-        mcp_server_surface(name, server)
-        for name, server in sorted((servers_value if isinstance(servers_value, Mapping) else {}).items())
-        if isinstance(name, str) and isinstance(server, Mapping)
-    )
-    if len(servers) > _MAX_SERVERS:
-        # A partial surface would hide what the release can reach, so refuse instead of truncating.
-        raise ValueError(f"the plugin declares more than {_MAX_SERVERS} MCP servers")
-    skills = plugin.get("skills")
-    commands = plugin.get("commands")
-    agents = plugin.get("agents")
+    native = release_check(check_report)
+    runtimes = tuple(RuntimeSupport(**row) for row in native["runtimes"])
+    servers = tuple(_server_surface(row) for row in native["mcp_servers"])
 
     return PluginReleasePublicFacts(
         repository=repository,
@@ -398,22 +229,22 @@ def project_plugin_release_public_facts(
         ref=ref,
         workflow_run_id=workflow_run_id,
         guard_version=guard_version,
-        plugin_name=_text(plugin.get("name")),
-        plugin_version=_text(plugin.get("version"), limit=100),
+        plugin_name=native["plugin_name"],
+        plugin_version=native["plugin_version"],
         scan_profile=scan_profile,
         score=score,
         grade=grade,
         max_severity=max_severity,
         findings_total=findings_total,
-        check_passed=check_report.get("passed") is True,
-        check_errors=_count(summary.get("errors")),
-        check_warnings=_count(summary.get("warnings")),
-        check_codes=tuple(codes),
+        check_passed=native["check_passed"],
+        check_errors=native["check_errors"],
+        check_warnings=native["check_warnings"],
+        check_codes=tuple(native["check_codes"]),
         runtimes=runtimes,
-        skills=len(skills) if isinstance(skills, list) else 0,
-        commands=len(commands) if isinstance(commands, list) else 0,
-        agents=len(agents) if isinstance(agents, list) else 0,
-        hooks=isinstance(plugin.get("hooks"), str),
+        skills=native["skills"],
+        commands=native["commands"],
+        agents=native["agents"],
+        hooks=native["hooks"],
         mcp_servers=servers,
         generated_at=observed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
         visibility=visibility,
@@ -479,9 +310,24 @@ def plugin_release_evidence_dict(evidence: PluginReleaseEvidence) -> dict[str, o
     return document
 
 
+def _compose_evidence(evidence: PluginReleaseEvidence):
+    from .native_plugin_release_evidence import compose_required
+
+    # Supply typed public fields; retain the dataclass API without a second
+    # Python evidence composer. Native validation checks every field.
+    facts = {key: getattr(evidence, key) for key in PluginReleasePublicFacts.__required_keys__}
+    if (
+        evidence.schema_version != SCHEMA_VERSION
+        or evidence.claim != CLAIM
+        or evidence.sensitive_content_included is not False
+    ):
+        raise ValueError("invalid release evidence contract")
+    return compose_required(facts, evidence.sbom)
+
+
 def plugin_release_evidence_json(evidence: PluginReleaseEvidence) -> str:
-    return json.dumps(plugin_release_evidence_dict(evidence), sort_keys=True, indent=2, ensure_ascii=True) + "\n"
+    return _compose_evidence(evidence).body
 
 
 def plugin_release_evidence_sha256(evidence: PluginReleaseEvidence) -> str:
-    return hashlib.sha256(plugin_release_evidence_json(evidence).encode("utf-8")).hexdigest()
+    return _compose_evidence(evidence).sha256

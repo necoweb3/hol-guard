@@ -16,39 +16,47 @@ matching native runtime can select components without receiving their values.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib
 import json
 import re
 import sys
-import uuid
-from base64 import b64decode
-from binascii import Error as BinasciiError
+import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 
-from .plugin_release_sbom_admission import select_component_ordinals
+from .guard.mdm.runtime_request import runtime_answer
+from .native_capability_projection import project_report
+from .native_report_render import NativeReportUnavailableError
+from .plugin_release_sbom_admission import (
+    NativeReleaseSbomAdmissionError,
+    select_component_ordinals,
+)
 
 tomllib = importlib.import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
 
 SPEC_VERSION = "1.6"
 MAX_COMPONENTS = 50_000
 _MAX_FILE_BYTES = 32 * 1024 * 1024
-_MAX_TEXT = 214
-_REQUIREMENT_RE = re.compile(
-    r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*===?\s*([A-Za-z0-9][A-Za-z0-9._+!-]*)\s*(?:(?:[;#\\]|--).*)?$"
-)
-_LAUNCH_RE = re.compile(r"^((?:@[^@/\s]+/)?[^@=<>!~\s\[]+)(?:\[[^\]]*\])?(?:(@|==)(.+)|[<>!~=].*)?$")
-_NPM_EXACT_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
-_PYPI_EXACT_RE = re.compile(r"^\d[0-9A-Za-z._+!-]*$")
 _DEV_REQUIREMENTS = frozenset(
-    {"dev", "develop", "development", "test", "tests", "testing", "lint", "docs", "doc", "ci", "typing"}
+    {
+        "dev",
+        "develop",
+        "development",
+        "test",
+        "tests",
+        "testing",
+        "lint",
+        "docs",
+        "doc",
+        "ci",
+        "typing",
+    }
 )
-_NPM_LAUNCHERS = frozenset({"npx", "bunx", "pnpx"})
-_LOCAL_UV_SOURCES = frozenset({"editable", "virtual", "directory", "path"})
 
 Ecosystem = Literal["npm", "pypi"]
 Scope = Literal["required", "optional"]
@@ -87,14 +95,6 @@ class PluginReleaseSbom:
     summary: SbomSummary
 
 
-def _pypi_name(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
-
-
-def _text(value: object) -> str | None:
-    return value if isinstance(value, str) and value and len(value) <= _MAX_TEXT and value.isprintable() else None
-
-
 def _read(path: Path) -> str | None:
     """A regular file directly in the plugin folder, or nothing."""
 
@@ -106,47 +106,87 @@ def _read(path: Path) -> str | None:
         return None
 
 
-def _sha512(integrity: object) -> str | None:
-    if not isinstance(integrity, str):
-        return None
-    for entry in integrity.split():
-        if entry.startswith("sha512-"):
-            try:
-                digest = b64decode(entry.removeprefix("sha512-"), validate=True)
-            except (BinasciiError, ValueError):
-                return None
-            return digest.hex() if len(digest) == 64 else None
-    return None
+def _sbom_project(body: dict[str, object]) -> object:
+    try:
+        return project_report(body, runtime_answer)
+    except NativeReportUnavailableError as error:
+        raise NativeReleaseSbomAdmissionError("native_release_sbom_projection_unavailable") from error
 
 
-def _npm_entry(name: str, entry: Mapping[str, object]) -> SbomComponent | None:
-    if entry.get("dev") is True or entry.get("link") is True:
-        return None
-    version = _text(entry.get("version"))
-    if version is None or _text(name) is None:
-        return None
-    optional = entry.get("optional") is True or entry.get("devOptional") is True
-    return SbomComponent(
-        ecosystem="npm",
-        name=name,
-        version=version,
-        scope="optional" if optional else "required",
-        sha512=_sha512(entry.get("integrity")),
-        source="package-lock.json",
-    )
+def _parse_components(kind: str, candidates: Iterable[dict[str, object]]) -> list[SbomComponent]:
+    result: list[SbomComponent] = []
+    rows: list[dict[str, object]] = []
+    size = 0
+
+    def flush() -> None:
+        answer = _sbom_project(
+            {
+                "op": "release_sbom_parse",
+                "kind": kind,
+                "python_minor": sys.version_info.minor,
+                "rows": rows,
+            }
+        )
+        if not isinstance(answer, list) or len(answer) > len(rows):
+            raise NativeReleaseSbomAdmissionError("invalid native SBOM candidates")
+        for row in answer:
+            if (
+                not isinstance(row, dict)
+                or set(row)
+                != {
+                    "ecosystem",
+                    "name",
+                    "version",
+                    "scope",
+                    "sha512",
+                    "source",
+                    "vcs_url",
+                }
+                or row["ecosystem"] not in ("npm", "pypi")
+                or row["scope"] not in ("required", "optional")
+                or not isinstance(row["name"], str)
+                or not isinstance(row["source"], str)
+                or any(
+                    row[field] is not None and not isinstance(row[field], str)
+                    for field in ("version", "sha512", "vcs_url")
+                )
+                or (row["sha512"] is not None and re.fullmatch("[a-f0-9]{128}", row["sha512"]) is None)
+            ):
+                raise NativeReleaseSbomAdmissionError("invalid native SBOM component")
+            result.append(SbomComponent(**row))
+
+    for row in candidates:
+        width = len(json.dumps(row, ensure_ascii=True, default=str)) + 128
+        if rows and (size + width > 1024 * 1024 or len(rows) >= 4096):
+            flush()
+            rows, size = [], 0
+        rows.append(row)
+        size += width
+    if rows:
+        flush()
+    return result
 
 
-def _npm_tree(dependencies: object) -> Iterable[SbomComponent]:
-    """Lockfile version 1 nests dependencies under each package."""
+def _npm_fields(name: str, entry: Mapping[str, object]) -> dict[str, object]:
+    ignored = entry.get("dev") is True or entry.get("link") is True
+    return {
+        "name": name,
+        "entry": {
+            **{key: entry.get(key) is True for key in ("dev", "link", "optional", "devOptional")},
+            **{
+                key: value if not ignored and isinstance(value := entry.get(key), str) else None
+                for key in ("version", "integrity")
+            },
+        },
+    }
 
-    if not isinstance(dependencies, Mapping):
-        return
-    for name, entry in dependencies.items():
-        if isinstance(name, str) and isinstance(entry, Mapping):
-            component = _npm_entry(name, entry)
-            if component is not None:
-                yield component
-            yield from _npm_tree(entry.get("dependencies"))
+
+def _npm_tree(dependencies: object) -> Iterable[dict[str, object]]:
+    if isinstance(dependencies, Mapping):
+        for name, entry in dependencies.items():
+            if isinstance(name, str) and isinstance(entry, Mapping):
+                yield _npm_fields(name, entry)
+                yield from _npm_tree(entry.get("dependencies"))
 
 
 def npm_components(text: str) -> list[SbomComponent]:
@@ -158,39 +198,63 @@ def npm_components(text: str) -> list[SbomComponent]:
         return []
     packages = lock.get("packages")
     if not isinstance(packages, Mapping):
-        return list(_npm_tree(lock.get("dependencies")))
-    found: list[SbomComponent] = []
-    for key, entry in packages.items():
-        if not isinstance(key, str) or "node_modules/" not in key or not isinstance(entry, Mapping):
+        return _parse_components("npm", _npm_tree(lock.get("dependencies")))
+    return _parse_components(
+        "npm",
+        (
+            _npm_fields(
+                alias if isinstance(alias := entry.get("name"), str) else key.rsplit("node_modules/", 1)[1],
+                entry,
+            )
+            for key, entry in packages.items()
+            if isinstance(key, str) and "node_modules/" in key and isinstance(entry, Mapping)
+        ),
+    )
+
+
+def _requirements_wire(text: str, source: str) -> Iterable[dict[str, object]]:
+    for raw in text.splitlines():
+        line = raw.strip()
+        # These forms cannot contain a pin under the native grammar. They
+        # need not enter the bounded transport, regardless of their length.
+        if not line or line.startswith(("#", "-")) or "==" not in line:
             continue
-        alias = entry.get("name")
-        name = alias if isinstance(alias, str) else key.rsplit("node_modules/", 1)[1]
-        component = _npm_entry(name, entry)
-        if component is not None:
-            found.append(component)
-    return found
+        if len(json.dumps(line, ensure_ascii=True)) > 1024 * 1024:
+            encoded = projectable_requirement_line(line)
+            yield {"line_zlib": encoded, "source": source}
+        else:
+            yield {"line": line, "source": source}
+
+
+def projectable_requirement_line(line: str) -> str:
+    # Lossless bounded compression is framing only; Rust still parses the
+    # complete line, including extras and the suffix. No pin is inferred here.
+    from .native_capability_projection import _encode
+
+    value = _encode(line)
+    assert isinstance(value, str)
+    return base64.b64encode(zlib.compress(value.encode("utf-8"))).decode("ascii")
 
 
 def requirements_components(text: str, source: str) -> list[SbomComponent]:
-    found: list[SbomComponent] = []
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith(("#", "-")):
-            continue
-        match = _REQUIREMENT_RE.match(line)
-        if match is None or len(match.group(1)) > _MAX_TEXT or len(match.group(2)) > _MAX_TEXT:
-            continue
-        found.append(
-            SbomComponent(
-                ecosystem="pypi",
-                name=_pypi_name(match.group(1)),
-                version=match.group(2),
-                scope="required",
-                sha512=None,
-                source=source,
-            )
-        )
-    return found
+    return _parse_components("requirements", _requirements_wire(text, source))
+
+
+def _uv_fields(entry: Mapping[str, object]) -> dict[str, object]:
+    source = entry.get("source")
+    public_source = (
+        {
+            **{key: True for key in ("editable", "virtual", "directory", "path") if key in source},
+            **({"git": source["git"]} if isinstance(source.get("git"), str) else {}),
+        }
+        if isinstance(source, Mapping)
+        else None
+    )
+    return {
+        "name": entry.get("name") if isinstance(entry.get("name"), str) else None,
+        "version": entry.get("version") if isinstance(entry.get("version"), str) else None,
+        "source": public_source,
+    }
 
 
 def uv_components(text: str) -> list[SbomComponent]:
@@ -199,74 +263,26 @@ def uv_components(text: str) -> list[SbomComponent]:
     except (ValueError, TypeError):
         return []
     packages = lock.get("package")
-    found: list[SbomComponent] = []
-    for entry in packages if isinstance(packages, list) else ():
-        if not isinstance(entry, Mapping):
-            continue
-        source = entry.get("source")
-        if isinstance(source, Mapping) and _LOCAL_UV_SOURCES.intersection(source):
-            continue
-        name = _text(entry.get("name"))
-        version = _text(entry.get("version"))
-        if name is None or version is None:
-            continue
-        git = _text(source.get("git")) if isinstance(source, Mapping) else None
-        found.append(
-            SbomComponent(
-                ecosystem="pypi",
-                name=_pypi_name(name),
-                version=version,
-                scope="required",
-                sha512=None,
-                source="uv.lock",
-                vcs_url=f"git+{git}" if git else None,
-            )
+    return (
+        _parse_components(
+            "uv",
+            (_uv_fields(entry) for entry in packages if isinstance(entry, Mapping)),
         )
-    return found
-
-
-def _split_launch(package: str, *, npm: bool) -> tuple[str, str | None] | None:
-    """Name and exact version of a launcher spec; tags and ranges keep no version."""
-
-    match = _LAUNCH_RE.match(package)
-    if match is None:
-        return None
-    name, operator, spec = match.groups()
-    exact = _NPM_EXACT_RE if npm else _PYPI_EXACT_RE
-    version = spec if spec and (operator == "@" or not npm) and exact.match(spec) else None
-    if npm:
-        return name, version.removeprefix("v") if version else None
-    return _pypi_name(name), version
+        if isinstance(packages, list)
+        else []
+    )
 
 
 def launcher_components(servers: Sequence[object]) -> list[SbomComponent]:
-    """Packages MCP servers start at launch; an unpinned one has no version."""
-
-    found: list[SbomComponent] = []
-    for server in servers:
-        package = getattr(server, "package", None)
-        command = getattr(server, "command", None)
-        if not isinstance(package, str) or not isinstance(command, str):
-            continue
-        launcher = command.lower().removesuffix(".cmd").removesuffix(".exe")
-        if launcher not in _NPM_LAUNCHERS and launcher != "uvx":
-            continue
-        npm = launcher in _NPM_LAUNCHERS
-        split = _split_launch(package, npm=npm)
-        if split is None:
-            continue
-        name, version = split
-        found.append(
-            SbomComponent(
-                ecosystem="npm" if npm else "pypi",
-                name=name,
-                version=version,
-                scope="required",
-                sha512=None,
-                source="mcp-launcher",
-            )
-        )
-    return found
+    return _parse_components(
+        "launcher",
+        (
+            {"package": package, "command": command}
+            for server in servers
+            if isinstance(package := getattr(server, "package", None), str)
+            and isinstance(command := getattr(server, "command", None), str)
+        ),
+    )
 
 
 def _is_dev_requirements(filename: str) -> bool:
@@ -294,28 +310,8 @@ def _locked_components(plugin_dir: Path) -> list[SbomComponent]:
     return found
 
 
-def _legacy_selection(found: list[SbomComponent], launchers: Sequence[SbomComponent]) -> list[SbomComponent]:
-    locked = {(component.ecosystem, component.name) for component in found}
-    # A locked entry is more specific than an unpinned launcher reference to the same package.
-    found.extend(
-        component
-        for component in launchers
-        if component.version is not None or (component.ecosystem, component.name) not in locked
-    )
-    unique: dict[str, SbomComponent] = {}
-    for component in found:
-        unique.setdefault(component.purl, component)
-    return sorted(unique.values(), key=lambda component: component.purl)
-
-
-def collect_components(plugin_dir: Path, servers: Sequence[object]) -> list[SbomComponent]:
-    """Collect the standalone component list, without imposing the release document cap."""
-    return _legacy_selection(_locked_components(plugin_dir), launcher_components(servers))
-
-
-def _release_components(plugin_dir: Path, servers: Sequence[object]) -> list[SbomComponent]:
-    found = _locked_components(plugin_dir)
-    launchers = launcher_components(servers)
+def _select_components(plugin_dir: Path, servers: Sequence[object], *, cap: int | None) -> list[SbomComponent]:
+    found, launchers = _locked_components(plugin_dir), launcher_components(servers)
     components = [*found, *launchers]
     if not components:
         return []
@@ -323,26 +319,54 @@ def _release_components(plugin_dir: Path, servers: Sequence[object]) -> list[Sbo
     facts = [(False, False) for _ in found] + [
         (component.version is None, (component.ecosystem, component.name) in locked) for component in launchers
     ]
-    selected = select_component_ordinals([component.purl for component in components], facts, MAX_COMPONENTS)
-    if selected is None:
-        return _legacy_selection(found, launchers)
-    return [components[index] for index in selected]
+    purls = [component.purl for component in components]
+    if cap is not None:
+        return [components[index] for index in select_component_ordinals(purls, facts, cap)]
+    # Standalone collection is uncapped. Disjoint sorted rank ranges preserve
+    # the original global order without putting actual PURLs on the native wire.
+    ranks = {purl: rank for rank, purl in enumerate(sorted(set(purls)))}
+    buckets: dict[int, list[int]] = {}
+    for index, purl in enumerate(purls):
+        buckets.setdefault(ranks[purl] // 50_000, []).append(index)
+    result = []
+    for bucket in sorted(buckets):
+        indices = buckets[bucket]
+        selected = select_component_ordinals([purls[i] for i in indices], [facts[i] for i in indices], 50_000)
+        result.extend(components[indices[i]] for i in selected)
+    return result
 
 
-def _component_json(component: SbomComponent) -> dict[str, object]:
-    document: dict[str, object] = {
-        "type": "library",
-        "bom-ref": component.purl,
-        "name": component.name,
-        "purl": component.purl,
-        "scope": component.scope,
-        "properties": [{"name": "hol:source", "value": component.source}],
-    }
-    if component.version:
-        document["version"] = component.version
-    if component.sha512:
-        document["hashes"] = [{"alg": "SHA-512", "content": component.sha512}]
-    return document
+def collect_components(plugin_dir: Path, servers: Sequence[object]) -> list[SbomComponent]:
+    """Collect the standalone component list without imposing the release document cap."""
+    return _select_components(plugin_dir, servers, cap=None)
+
+
+def _release_components(plugin_dir: Path, servers: Sequence[object]) -> list[SbomComponent]:
+    return _select_components(plugin_dir, servers, cap=MAX_COMPONENTS)
+
+
+def _sbom_fragments(
+    components: Sequence[SbomComponent],
+) -> Iterable[list[dict[str, object]]]:
+    rows: list[dict[str, object]] = []
+    size = 0
+    for component in components:
+        row: dict[str, object] = {
+            "name": component.name,
+            "purl": component.purl,
+            "scope": component.scope,
+            "source": component.source,
+            "version": component.version,
+            "sha512": component.sha512,
+        }
+        width = len(json.dumps(row, ensure_ascii=True)) + 128
+        if rows and (size + width > 1024 * 1024 or len(rows) >= 2048):
+            yield rows
+            rows, size = [], 0
+        rows.append(row)
+        size += width
+    if rows:
+        yield rows
 
 
 def build_plugin_release_sbom(
@@ -360,22 +384,39 @@ def build_plugin_release_sbom(
     components = _release_components(plugin_dir, servers)
     if not components or len(components) > MAX_COMPONENTS:
         return None
-    subject: dict[str, object] = {"type": "application", "bom-ref": "plugin", "name": plugin_name or repository}
-    if plugin_version:
-        subject["version"] = plugin_version
-    document = {
-        "bomFormat": "CycloneDX",
-        "specVersion": SPEC_VERSION,
-        "serialNumber": f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, f'https://github.com/{repository}/commit/{commit_sha}')}",
-        "version": 1,
-        "metadata": {
-            "tools": {"components": [{"type": "application", "name": "hol-guard", "version": guard_version}]},
-            "component": subject,
+    header = _sbom_project(
+        {
+            "op": "release_sbom_document",
+            "phase": "header",
+            "repository": repository,
+            "commit_sha": commit_sha,
+            "plugin_name": plugin_name,
+            "plugin_version": plugin_version,
+            "guard_version": guard_version,
         },
-        "components": [_component_json(component) for component in components],
-        "dependencies": [{"ref": "plugin", "dependsOn": [component.purl for component in components]}],
-    }
-    text = json.dumps(document, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
+    )
+    if (
+        not isinstance(header, dict)
+        or header.keys() != {"opening", "middle", "tail", "separator"}
+        or not all(isinstance(v, str) for v in header.values())
+    ):
+        raise NativeReleaseSbomAdmissionError("invalid native SBOM header")
+    rendered, references = [], []
+    for batch in _sbom_fragments(components):
+        answer = _sbom_project({"op": "release_sbom_document", "phase": "components", "components": batch})
+        if (
+            not isinstance(answer, dict)
+            or answer.keys() != {"components", "references", "count"}
+            or type(answer["count"]) is not int
+            or answer["count"] != len(batch)
+            or not isinstance(answer["components"], str)
+            or not isinstance(answer["references"], str)
+        ):
+            raise NativeReleaseSbomAdmissionError("invalid native SBOM component fragment")
+        rendered.append(answer["components"])
+        references.append(answer["references"])
+    separator = header["separator"]
+    text = header["opening"] + separator.join(rendered) + header["middle"] + separator.join(references) + header["tail"]
     return PluginReleaseSbom(
         document=text,
         summary=SbomSummary(

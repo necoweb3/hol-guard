@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+
 from codex_plugin_scanner import (
     action_scan_reports,
     reporting,
@@ -54,15 +55,18 @@ def _fixture(path: Path) -> ScanResult:
     return ScanResult(100, "A", (), "2026-01-01T00:00:00Z", str(path), findings=rows)
 
 
-def _legacy_bytes(result: ScanResult, monkeypatch: pytest.MonkeyPatch) -> str:
-    with monkeypatch.context() as isolated:
-        isolated.setattr(bridge, "runtime_answer", lambda *_args, **_kwargs: None)
-        return reporting.format_sarif(result)
+def _require_native_report() -> None:
+    features = ("native-scanner-sarif-projection-v1", "native-scanner-report-render-v1")
+    if not all(runtime_offers(feature, allow_bundled_helper=True) for feature in features):
+        if os.environ.get("HOL_GUARD_NATIVE_REGRESSION") == "1":
+            pytest.fail("matching native SARIF projection and renderer required")
+        pytest.skip("matching native SARIF runtime not installed")
 
 
-def test_sarif_legacy_exact_output_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sarif_exact_output_contract(tmp_path: Path) -> None:
+    _require_native_report()
     scan = _fixture(tmp_path)
-    run = json.loads(_legacy_bytes(scan, monkeypatch))["runs"][0]
+    run = json.loads(reporting.format_sarif(scan))["runs"][0]
     assert [row["ruleId"] for row in run["results"]] == [
         "late",
         "late",
@@ -88,13 +92,10 @@ def test_sarif_legacy_exact_output_contract(tmp_path: Path, monkeypatch: pytest.
     assert rules[0]["properties"]["precision"] == "medium"
 
 
-def test_native_sarif_matches_legacy_across_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    if not runtime_offers("native-scanner-sarif-projection-v1"):
-        if os.environ.get("HOL_GUARD_NATIVE_REGRESSION") == "1":
-            pytest.fail("matching SARIF projection runtime required")
-        pytest.skip("matching SARIF projection runtime not installed")
+def test_native_sarif_matches_single_frame_across_frames(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _require_native_report()
     scan = _fixture(tmp_path)
-    expected = _legacy_bytes(scan, monkeypatch)
+    expected = reporting.format_sarif(scan)
     monkeypatch.setattr(bridge, "_MAX_ROWS", 2)
     actual = bridge.runtime_answer
     calls = []
@@ -120,10 +121,6 @@ def test_native_sarif_matches_legacy_across_frames(tmp_path: Path, monkeypatch: 
 
     monkeypatch.setattr(bridge, "runtime_answer", request)
 
-    def no_fallback(_findings):
-        pytest.fail("matching native runtime must not use legacy projection")
-
-    monkeypatch.setattr(reporting, "_legacy_sarif_rows", no_fallback)
     assert reporting.format_sarif(scan) == expected
     assert len(calls) == 3 and calls[1]["prior_winners"] == [(0, 1, 0)]
 
@@ -269,7 +266,13 @@ def test_public_sarif_refusal_is_atomic(
     assert sidecar.read_text(encoding="utf-8") == "prior JSON"
 
 
-def test_report_stop_does_not_render_legacy_sarif(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_report_stop_does_not_render_sarif(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bridge, "native_process_stop_requested", lambda: True)
     with pytest.raises(bridge.NativeSarifProjectionError, match="no SARIF report was written"):
+        reporting.format_sarif(_fixture(tmp_path))
+
+
+def test_missing_native_sarif_runtime_cannot_render_a_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(bridge, "runtime_answer", lambda *_args, **_kwargs: None)
+    with pytest.raises(bridge.NativeSarifProjectionError):
         reporting.format_sarif(_fixture(tmp_path))

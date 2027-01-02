@@ -20,6 +20,11 @@ pub(super) fn run() -> Result<(), String> {
         return result;
     }
     match args.as_slice() {
+        #[cfg(unix)]
+        [command, flag] if command == "sqlite-store-fresh-init" && flag == "--stdin" => {
+            let bytes = read_stdin_bounded()?;
+            write_json(&sqlite_store_probe::recovery_schema::fresh_command(&bytes)?)
+        }
         #[cfg(feature = "agent_network_mls")]
         [command, flag, home, input]
             if command == "cluster-inbox" && flag == "--guard-home"
@@ -704,8 +709,8 @@ pub(super) fn run() -> Result<(), String> {
             let bytes = read_stdin_bounded()?;
             write_json(&crate::scanner_skill_trust_rubric::project(&bytes)?)
         }
-        [command, flag] if command == scanner_category_validation::COMMAND && flag == "--stdin" => {
-            let response = scanner_category_validation::run(io::stdin().lock())
+        [command, flag] if scanner_category_validation::is_command(command) && flag == "--stdin" => {
+            let response = scanner_category_validation::run_command(command, io::stdin().lock())
                 .map_err(|error| error.to_string())?;
             write_bytes_response(&response)
         }
@@ -731,6 +736,14 @@ pub(super) fn run() -> Result<(), String> {
         [command, flag] if command == scanner_action_report::COMMAND && flag == "--stdin" => {
             let bytes = read_stdin_bounded()?;
             write_bytes_response(&scanner_action_report::run(&bytes)?)
+        }
+        [command, flag]
+            if (command == crate::scanner_report_render::COMMAND
+                || command == crate::scanner_report_render::LARGE_COMMAND)
+                && flag == "--stdin" =>
+        {
+            let response = crate::scanner_report_render::read(command, std::io::stdin().lock())?;
+            write_json(&response)
         }
         [command, flag] if storage_retention::is_command(command) && flag == "--stdin" => {
             let response = storage_retention::run_command(io::stdin().lock())?;
@@ -1054,11 +1067,13 @@ pub(super) fn run() -> Result<(), String> {
             let bytes = read_stdin_bounded()?;
             write_json(&secrets_cli::run_command(&bytes)?)
         }
+        [command, flag] if command == crate::scanner_ecosystem::COMMAND && flag == "--stdin" => {
+            write_json(&crate::scanner_ecosystem::answer(&read_stdin_bounded()?))
+        }
         [command, flag]
-            if command == crate::aibom_stored_export_wire::COMMAND && flag == "--stdin" =>
+            if crate::aibom_stored_export_wire::is_command(command) && flag == "--stdin" =>
         {
-            let bytes = read_stdin_bounded()?;
-            write_json(&crate::aibom_stored_export_wire::answer(&bytes))
+            write_json(&crate::aibom_stored_export_wire::read_command(command, std::io::stdin().lock())?)
         }
         [command, flag] if command == guard_plugin_kit::COMMAND && flag == "--stdin" => {
             let bytes = read_stdin_bounded()?;

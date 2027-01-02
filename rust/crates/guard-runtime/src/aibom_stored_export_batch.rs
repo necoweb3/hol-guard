@@ -6,20 +6,28 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use guard_command::aibom_reporting::{
-    prepare_stored_export_row, ArtifactMetadataIndex, HarnessContext, ReportingApi, ReportingDeps,
-    StoreApi, StoredExportError, StoredExportRedaction, StoredExportRowPlan,
+    prepare_stored_row, stored_export_identity, ArtifactMetadataIndex, HarnessContext,
+    ReportingApi, ReportingDeps, StoreApi, StoredExportError, StoredExportRowPlan,
     StoredSkillObservation,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::aibom_stored_skill_path::{observes, ExistsErrors};
-use crate::inventory_export_redaction::aibom_extensions::extract;
+use crate::aibom_stored_skill_path::{observes_with_username, ExistsErrors};
+#[path = "aibom_stored_scalar_codec.rs"]
+pub(crate) mod scalar_codec;
+use scalar_codec::ScalarCodec;
+#[path = "aibom_stored_path_resolve.rs"]
+mod path_resolve;
 
 const BATCH_SCHEMA: &str = "guard.aibom-stored-export-batch.v1";
-pub(super) const MAX_BATCH_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ROWS: usize = 256;
 const MAX_SNAPSHOT_ITEMS: usize = 2048;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +38,18 @@ struct BatchInput {
     cwd: PathBuf,
     report_home: PathBuf,
     user_home: Option<PathBuf>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    drive_cwds: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    scalar_map: BTreeMap<u32, u32>,
+    #[serde(default)]
+    reserved_scalars: std::collections::BTreeSet<u32>,
+    #[serde(default = "default_true")]
+    include_trust_verdict: bool,
+    #[serde(default)]
+    escaped_metadata: bool,
     python_minor: u16,
     rows: Vec<Map<String, Value>>,
     snapshot_items: Vec<SnapshotItem>,
@@ -47,6 +67,9 @@ struct SnapshotItem {
 struct ExportServices<'a> {
     cwd: &'a Path,
     user_home: Option<&'a Path>,
+    username: Option<&'a str>,
+    drive_cwds: &'a BTreeMap<String, PathBuf>,
+    codec: &'a ScalarCodec,
     exists_errors: ExistsErrors,
 }
 
@@ -56,7 +79,30 @@ impl ReportingApi for ExportServices<'_> {
         raw: Option<&Value>,
         _context: &HarnessContext,
     ) -> Result<StoredSkillObservation, StoredExportError> {
-        observes(raw, self.cwd, self.user_home, self.exists_errors)
+        #[cfg(windows)]
+        let drive_cwd = raw.and_then(Value::as_str).and_then(|value| {
+            match Path::new(value).components().next() {
+                Some(std::path::Component::Prefix(prefix)) => self
+                    .drive_cwds
+                    .get(&prefix.as_os_str().to_string_lossy().to_ascii_uppercase())
+                    .map(PathBuf::as_path),
+                _ => None,
+            }
+        });
+        #[cfg(not(windows))]
+        let drive_cwd = {
+            let _ = self.drive_cwds;
+            None
+        };
+        observes_with_username(
+            raw,
+            self.cwd,
+            self.user_home,
+            self.username,
+            drive_cwd,
+            self.exists_errors,
+            Some(self.codec),
+        )
     }
 
     fn extract_aibom_metadata_extensions(
@@ -98,14 +144,78 @@ impl StoreApi for ExportServices<'_> {
     }
 }
 
-fn extract_ordered(metadata: &str) -> Result<Map<String, Value>, StoredExportError> {
-    let extensions = extract(metadata).map_err(|_| StoredExportError::MetadataUnavailable)?;
-    // Refuse values the native report envelope cannot represent unchanged.
-    serde_json::from_str(&extensions).map_err(|_| StoredExportError::MetadataUnavailable)
+struct ExportRedaction<'a> {
+    cwd: &'a Path,
+    drive_cwds: &'a BTreeMap<String, PathBuf>,
+    codec: &'a ScalarCodec,
 }
-
+impl guard_command::aibom_reporting::RedactionApi for ExportRedaction<'_> {
+    fn redact_local_path(&self, path: &Path, home: &Path) -> String {
+        guard_command::inventory_path_redaction::redact_local_path_with(
+            &path.to_string_lossy(),
+            Some(home),
+            self.cwd,
+            &|text, cwd| path_resolve::resolve_encoded(self.codec, text, cwd, self.drive_cwds),
+        )
+    }
+    fn _redact_command_value(&self, value: &str, home: &Path, workspace: Option<&Path>) -> String {
+        guard_command::inventory_path_redaction::redact_command_value_with(
+            value,
+            home,
+            workspace,
+            self.cwd,
+            &|text, cwd| path_resolve::resolve_encoded(self.codec, text, cwd, self.drive_cwds),
+        )
+    }
+}
+type EncodedFields = BTreeMap<String, String>;
+fn extract_ordered(metadata: &str, escaped: bool) -> Result<EncodedFields, StoredExportError> {
+    crate::inventory_export_redaction::aibom_extensions::extract_encoded_fields(metadata, escaped)
+        .map(|v| v.into_iter().collect())
+        .map_err(|_| StoredExportError::MetadataUnavailable)
+}
+fn field_placeholders(fields: &EncodedFields) -> Map<String, Value> {
+    fields
+        .keys()
+        .map(|key| (key.clone(), Value::Null))
+        .collect()
+}
+fn encode_row(
+    row: Map<String, Value>,
+    fields: &EncodedFields,
+    codec: &ScalarCodec,
+) -> Result<String, StoredExportError> {
+    if fields.keys().any(|key| row.get(key) != Some(&Value::Null)) {
+        return Err(StoredExportError::MetadataUnavailable);
+    }
+    let mut out = String::from("{");
+    for (key, value) in row {
+        if out.len() > 1 {
+            out.push(',')
+        }
+        out.push_str(&codec.restore_json(
+            &serde_json::to_string(&key).map_err(|_| StoredExportError::MetadataUnavailable)?,
+        ));
+        out.push(':');
+        if let Some(encoded) = fields.get(&key) {
+            out.push_str(encoded)
+        } else {
+            out.push_str(
+                &codec.restore_json(
+                    &serde_json::to_string(&value)
+                        .map_err(|_| StoredExportError::MetadataUnavailable)?,
+                ),
+            );
+        }
+    }
+    out.push('}');
+    Ok(out)
+}
 pub(super) struct Batch {
     plans: Vec<StoredExportRowPlan>,
+    fields: Vec<EncodedFields>,
+    codec: ScalarCodec,
+    escaped_metadata: bool,
 }
 
 impl Batch {
@@ -129,15 +239,22 @@ impl Batch {
             return Err(StoredExportError::InventoryPageInvalid);
         }
         let mut metadata = ArtifactMetadataIndex::new();
+        let mut encoded = BTreeMap::new();
         for item in input.snapshot_items {
-            let extensions = extract_ordered(&item.metadata)?;
-            if !extensions.is_empty() {
-                metadata.insert((item.harness, item.artifact_id), extensions);
+            let fields = extract_ordered(&item.metadata, input.escaped_metadata)?;
+            if !fields.is_empty() {
+                let key = (item.harness, item.artifact_id);
+                metadata.insert(key.clone(), field_placeholders(&fields));
+                encoded.insert(key, fields);
             }
         }
+        let codec = ScalarCodec::reserved(input.scalar_map, input.reserved_scalars)?;
         let services = ExportServices {
             cwd: &input.cwd,
             user_home: input.user_home.as_deref(),
+            username: input.username.as_deref(),
+            drive_cwds: &input.drive_cwds,
+            codec: &codec,
             exists_errors: if input.python_minor >= 14 {
                 ExistsErrors::NotPresent
             } else {
@@ -146,7 +263,11 @@ impl Batch {
         };
         let deps = ReportingDeps {
             api: &services,
-            redaction: &StoredExportRedaction { cwd: &input.cwd },
+            redaction: &ExportRedaction {
+                cwd: &input.cwd,
+                drive_cwds: &input.drive_cwds,
+                codec: &codec,
+            },
             store: &services,
         };
         let context = HarnessContext {
@@ -156,9 +277,26 @@ impl Batch {
         let plans = input
             .rows
             .iter()
-            .map(|row| prepare_stored_export_row(row, &metadata, &deps, &context))
+            .map(|row| {
+                prepare_stored_row(row, &metadata, &deps, &context, input.include_trust_verdict)
+            })
             .collect::<Result<_, _>>()?;
-        Ok(Self { plans })
+        let fields = input
+            .rows
+            .iter()
+            .map(|row| {
+                encoded
+                    .get(&stored_export_identity(row))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        Ok(Self {
+            plans,
+            fields,
+            codec,
+            escaped_metadata: input.escaped_metadata,
+        })
     }
 
     pub(super) fn binding(&self, original: &[u8]) -> Result<String, StoredExportError> {
@@ -171,6 +309,10 @@ impl Batch {
         digest.update((self.plans.len() as u64).to_be_bytes());
         for plan in &self.plans {
             plan.bind(&mut digest)?;
+        }
+        for (marker, point) in self.codec.mapping() {
+            digest.update(marker.to_be_bytes());
+            digest.update(point.to_be_bytes());
         }
         Ok(hex::encode(digest.finalize()))
     }
@@ -187,10 +329,32 @@ impl Batch {
             })
     }
 
+    pub(super) fn encoded_requests(&self) -> Result<Vec<Value>, StoredExportError> {
+        self.requests()
+            .map(|(index, artifact)| {
+                let raw = serde_json::to_string(artifact)
+                    .map_err(|_| StoredExportError::MetadataUnavailable)?;
+                Ok(serde_json::json!({"index":index,"artifact_json":self.codec.restore_json(&raw)}))
+            })
+            .collect()
+    }
+
     pub(super) fn finish(
         self,
         responses: impl IntoIterator<Item = (usize, String)>,
     ) -> Result<Vec<Map<String, Value>>, StoredExportError> {
+        self.finish_encoded(responses)?
+            .iter()
+            .map(|row| {
+                serde_json::from_str(row).map_err(|_| StoredExportError::MetadataUnavailable)
+            })
+            .collect()
+    }
+
+    pub(super) fn finish_encoded(
+        self,
+        responses: impl IntoIterator<Item = (usize, String)>,
+    ) -> Result<Vec<String>, StoredExportError> {
         let mut evidence = BTreeMap::new();
         let mut bytes: usize = 0;
         for (index, metadata) in responses {
@@ -203,18 +367,18 @@ impl Batch {
             }
         }
         let mut rows = Vec::with_capacity(self.plans.len());
-        for (index, plan) in self.plans.into_iter().enumerate() {
+        for (index, (plan, mut fields)) in self.plans.into_iter().zip(self.fields).enumerate() {
             let row = match plan {
                 StoredExportRowPlan::Complete(row) => row,
                 StoredExportRowPlan::NeedsLocalTrust(work) => {
                     let metadata = evidence
                         .remove(&index)
                         .ok_or(StoredExportError::SkillMetadataUnavailable)?;
-                    let selected = extract_ordered(&metadata)?;
-                    work.finish(&AlreadyRedacted, &selected)?
+                    fields = extract_ordered(&metadata, self.escaped_metadata)?;
+                    work.finish(&AlreadyRedacted, &field_placeholders(&fields))?
                 }
             };
-            rows.push(row);
+            rows.push(encode_row(row, &fields, &self.codec)?);
         }
         if !evidence.is_empty() {
             return Err(StoredExportError::SkillMetadataUnavailable);

@@ -11,7 +11,6 @@ from .aibom_models import (
     AibomCliOptions,
     AibomExportFormat,
 )
-from .aibom_reporting import _stored_skill_attributions
 from .harness_context import HarnessContext
 from .native_aibom_presentation import NativeAibomPresentationError, aggregate_redaction_report
 from .native_aibom_stored_export import project_stored_export
@@ -34,29 +33,7 @@ def build_inventory_json_payload(
         options=options,
         trust_attestation_context=api._resolve_trust_attestation_context(store, generated_at=generated_at),
     )
-    metadata_by_artifact = api._metadata_lookup_from_snapshots(snapshots)
-    items: list[dict[str, object]] = []
-    stored = list(store.list_inventory())
-    attributions = _stored_skill_attributions(stored, metadata_by_artifact, context.workspace_dir)
-    for item, (config_path, config_path_exists, attribution) in zip(stored, attributions, strict=True):
-        enriched = api._redact_inventory_store_item(item, home_dir=context.home_dir)
-        artifact_id = str(item.get("artifact_id") or "")
-        harness = str(item.get("harness") or "")
-        extensions = metadata_by_artifact.get((harness, artifact_id))
-        if not extensions:
-            extensions = api._store_only_artifact_metadata_extensions(
-                enriched,
-                context=context,
-                generated_at=generated_at,
-                config_path=config_path,
-                config_path_exists=config_path_exists,
-                attribution=attribution,
-            )
-            if config_path_exists is False:
-                enriched["present"] = False
-        if extensions:
-            enriched.update(extensions)
-        items.append(enriched)
+    items = project_stored_export(store, snapshots, context, generated_at=generated_at, include_trust_verdict=False)
     try:
         redaction_report = aggregate_redaction_report(snapshots)
     except NativeAibomPresentationError as error:
@@ -119,8 +96,6 @@ def build_aibom_export_payload(
     )
     serialized_snapshots = [api.serialize_inventory_snapshot(snapshot) for snapshot in snapshots]
     artifacts = project_stored_export(store, snapshots, context, generated_at=generated_at)
-    if artifacts is None:
-        artifacts = api._artifact_rows_from_store(store, snapshots, context=context, generated_at=generated_at)
     projected = project_report(
         snapshots,
         generated_at=generated_at,

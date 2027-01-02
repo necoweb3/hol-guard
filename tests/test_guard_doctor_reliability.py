@@ -21,6 +21,7 @@ from codex_plugin_scanner.guard.cli import commands_parser_policy, doctor_reliab
 from codex_plugin_scanner.guard.cli.commands_router import run_guard_command
 from codex_plugin_scanner.guard.native_daemon_manage import record_daemon_repair
 from scripts.ci.check_installed_doctor_reliability import _stable_text  # pyright: ignore[reportPrivateUsage]
+from tests.daemon_reliability_historical_oracle import render_reliability_report
 
 DAY_NS = 86_400 * 1_000_000_000
 
@@ -97,7 +98,7 @@ def test_the_text_report_lists_every_section() -> None:
         "orphaned_daemons": {"status": "known", "published_pid": 9, "pids": [11]},
     }
 
-    assert doctor_reliability.render_reliability_report(report).splitlines() == [
+    assert render_reliability_report(report).splitlines() == [
         "Guard daemon reliability, last 30 days",
         "",
         "Daemon exits: 3",
@@ -136,7 +137,7 @@ def test_partial_counts_are_marked_partial() -> None:
         "crash_reports": {"status": "scan_limit", "total": 0, "by_origin": {}, "by_stack": {}},
     }
 
-    lines = doctor_reliability.render_reliability_report(report).splitlines()
+    lines = render_reliability_report(report).splitlines()
 
     assert "Failed launches: 1 (a failure log could not be read safely; counts are partial)" in lines
     assert "Crash reports: 0 (scan_limit, partial)" in lines
@@ -269,7 +270,6 @@ def test_capable_local_text_uses_one_bound_route_without_legacy_fallback(
         return json.dumps(response) if response is not None else None
 
     monkeypatch.setattr(native_runtime, "_run_native_process", respond)
-    monkeypatch.setattr(doctor_reliability, "render_reliability_report", lambda _: pytest.fail("legacy fallback"))
     code = cli.main(
         [
             "doctor",
@@ -307,8 +307,6 @@ def test_capable_local_text_uses_one_bound_route_without_legacy_fallback(
 
 @pytest.mark.skipif(_runtime_binary() is None, reason="needs the native runtime binary")
 def test_public_text_matches_legacy_report_bytes_without_starting_daemon(tmp_path, monkeypatch) -> None:
-    from codex_plugin_scanner.guard.native_runtime import native_runtime_status
-
     monkeypatch.setenv("HOL_GUARD_NATIVE", "force")
     (tmp_path / "home").mkdir()
     guard_home = tmp_path / "guard-home"
@@ -316,18 +314,10 @@ def test_public_text_matches_legacy_report_bytes_without_starting_daemon(tmp_pat
     _event(guard_home, at, 7, "ready")
     _event(guard_home, at + 1, 7, "exiting", "sample_reason")
     _event(guard_home, at + 2, 9, "recovery_requested", "sample_recovery")
-    real_legacy = doctor_reliability.render_reliability_report
+    real_legacy = render_reliability_report
     raw = io.StringIO()
     assert run_guard_command(_args(tmp_path, days=90), output_stream=raw) == 0
     expected = real_legacy(json.loads(raw.getvalue()))
-
-    status = native_runtime_status()
-    if status.capabilities is not None and "daemon-reliability-text-v1" in status.capabilities.features:
-
-        def forbid(_report):
-            pytest.fail("native-capable local runtime invoked Python reliability rendering")
-
-        monkeypatch.setattr(doctor_reliability, "render_reliability_report", forbid)
 
     def no_gate(*_args, **_kwargs):
         pytest.fail("read-only reliability command entered lifecycle maintenance")
@@ -336,3 +326,68 @@ def test_public_text_matches_legacy_report_bytes_without_starting_daemon(tmp_pat
     output = io.StringIO()
     assert run_guard_command(_args(tmp_path, days=90, json=False), output_stream=output) == 0
     assert _stable_text(output.getvalue()) == _stable_text(expected)
+
+
+@pytest.mark.parametrize("helper_compatible", [False, True])
+def test_prior_runtime_cannot_render_reliability_or_receive_lifecycle_helper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    helper_compatible: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from codex_plugin_scanner.guard import native_runtime
+    from codex_plugin_scanner.guard.native_daemon_reliability import daemon_reliability_report, daemon_reliability_text
+
+    previous, helper = tmp_path / "previous", tmp_path / "helper"
+    monkeypatch.setattr(
+        native_runtime,
+        "native_runtime_status",
+        lambda **_: SimpleNamespace(
+            available=True,
+            compatible=True,
+            identity=SimpleNamespace(path=previous),
+            capabilities=SimpleNamespace(features=("daemon-manage-v1",)),
+        ),
+    )
+    monkeypatch.setattr(
+        native_runtime,
+        "native_bundled_helper_status",
+        lambda **_: SimpleNamespace(
+            available=True,
+            compatible=helper_compatible,
+            identity=SimpleNamespace(path=helper),
+            capabilities=SimpleNamespace(features=("daemon-manage-v1", "daemon-reliability-text-v1")),
+        ),
+    )
+    calls: list[tuple[Path, str]] = []
+
+    def respond(path, argv, *, input_text, **_kwargs):
+        assert argv == ("daemon-manage", "--stdin")
+        operation = json.loads(input_text)["op"]
+        calls.append((path, operation))
+        if operation == "reliability":
+            if json.loads(input_text)["args"].get("format") == "text":
+                return json.dumps(_native_text_reply(_NATIVE_TEXT))
+            return json.dumps({"schema": "hol-guard-daemon-reliability.v1", "window": {"days": 90}})
+        return "{}"
+
+    monkeypatch.setattr(native_runtime, "_run_native_process", respond)
+    if helper_compatible:
+        assert daemon_reliability_text(tmp_path, days=90, crash_reports_dir=None) == _NATIVE_TEXT
+        assert calls == [(helper, "reliability")]
+    else:
+        with pytest.raises(RuntimeError, match="requires the native runtime"):
+            _ = daemon_reliability_text(tmp_path, days=90, crash_reports_dir=None)
+        assert calls == []
+    # JSON already has a native contract on the older selected runtime,
+    # independent of whether the new text helper is available.
+    assert daemon_reliability_report(tmp_path, days=90) == {
+        "schema": "hol-guard-daemon-reliability.v1",
+        "window": {"days": 90},
+    }
+    assert calls[-1] == (previous, "reliability")
+    # An ordinary journal mutation, mocked before dispatch, stays with the
+    # selected runtime. The read-only report feature cannot share that route.
+    record_daemon_repair(tmp_path)
+    assert calls[-1][0] == previous and calls[-1][1] != "reliability"

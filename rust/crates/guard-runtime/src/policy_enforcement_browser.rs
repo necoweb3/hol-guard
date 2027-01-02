@@ -45,13 +45,13 @@ use serde_json::Value;
 
 #[path = "policy_enforcement_browser_saved.rs"]
 mod saved;
-use saved::blocked_or_unknown;
+pub(super) use saved::blocked_or_unknown;
 #[path = "policy_enforcement_browser_opened.rs"]
 mod opened;
 use opened::on_driver_pages;
 pub(crate) use opened::{product_asked, ships_with_product};
 
-const MCP_TOOL_RISK: &str = "mcp_dangerous_tool";
+pub(super) const MCP_TOOL_RISK: &str = "mcp_dangerous_tool";
 
 /// The reason code of a browser call's generic review that only the shipped unreviewed-MCP-tool
 /// setting raised to a reapproval. A site grant answers it as it answers the generic review.
@@ -261,16 +261,7 @@ pub(super) fn routine_browser_output(
     harness: &str,
     tool: &str,
 ) -> bool {
-    guard_policy_snapshot::observed_mcp_tool_action(
-        &snapshot.effective_policy.mcp_tool_actions,
-        harness,
-        tool,
-    )
-    .is_none()
-        && shipped_mcp_tool_setting(
-            &snapshot.effective_policy,
-            snapshot.compiled.harness_risk_actions.get(harness),
-        )
+    no_user_setting(snapshot, harness, tool)
         && routine_browser_call(
             &request.payload,
             &request.harness,
@@ -278,6 +269,18 @@ pub(super) fn routine_browser_output(
             request.cwd.as_deref(),
             Some(request.home_dir.as_str()),
         )
+}
+
+/// Whether the user set nothing of their own for `tool` or for unreviewed MCP tools.
+pub(super) fn no_user_setting(
+    snapshot: &AdmittedPolicySnapshot,
+    harness: &str,
+    tool: &str,
+) -> bool {
+    let policy = &snapshot.effective_policy;
+    guard_policy_snapshot::observed_mcp_tool_action(&policy.mcp_tool_actions, harness, tool)
+        .is_none()
+        && shipped_mcp_tool_setting(policy, snapshot.compiled.harness_risk_actions.get(harness))
 }
 
 /// Whether the unreviewed-MCP-tool setting, global and for `harness_risks` (this harness's
@@ -425,10 +428,22 @@ pub(super) fn shipped_reapproval(
     Ok(matches!(rest.as_str(), "allow" | "warn" | "review"))
 }
 
+/// Record the browser decision on `result` when its call is routine page work nothing holds.
+pub(super) fn lift_routine(
+    result: &mut PreToolResultV1,
+    payload: &Value,
+    cwd: Option<&str>,
+    home_dir: Option<&str>,
+) -> bool {
+    let (harness, event) = (&result.action.harness, &result.action.event);
+    routine_browser_call(payload, harness, event, cwd, home_dir)
+        && lift_unless_held(result, payload, cwd, home_dir)
+}
+
 /// Record the browser decision on `result`, unless a block the user saved in Guard may cover the
 /// call (`policy_enforcement_browser_saved.rs`) or the AI tool still runs an older server
 /// ([`lift_unless_stale`]). Whether lifted.
-pub(super) fn lift_unless_held(
+fn lift_unless_held(
     result: &mut PreToolResultV1,
     payload: &Value,
     cwd: Option<&str>,
@@ -467,8 +482,7 @@ pub(super) fn lift_unless_restart(result: &mut PreToolResultV1, restart: Option<
 }
 
 /// Whether raising `result` to `effective` leaves the browser decision's own reason standing. A
-/// `warn` floor stops nothing and shows nothing, so the reason the call runs is still that one.
-/// A stronger floor is the policy's decision and names itself.
+/// `warn` floor stops nothing and shows nothing, so that reason stands.
 pub(super) fn keeps_reason(result: &PreToolResultV1, effective: &str) -> bool {
     effective == "warn"
         && result.minimum_action == "allow"

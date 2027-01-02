@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
 from pathlib import Path
 
-from .native_daemon_manage import _MANAGE_OUTPUT_LIMIT, _ask, _checked_manage_answer, _daemon_manage
+from .native_daemon_manage import _MANAGE_OUTPUT_LIMIT, _checked_manage_answer, _daemon_manage
 
 _RELIABILITY_TEXT_FEATURE = "daemon-reliability-text-v1"
 _RELIABILITY_TEXT_LIMIT = 2 * _MANAGE_OUTPUT_LIMIT + 4 * 1024
@@ -14,7 +13,7 @@ _RELIABILITY_TEXT_LIMIT = 2 * _MANAGE_OUTPUT_LIMIT + 4 * 1024
 
 # Rust's daemon_manage_reliability_text.rs owns rendering. Check the stable v1
 # envelope where it is received so incomplete transport replies cannot print
-# as reports. Legacy peers still return the original report on the one call.
+# as reports. A selected older runtime must use the verified current report helper.
 # Indented rows and parenthesized source notes are display copy, not markers.
 _SECTIONS = (
     ("Daemon exits: ", r"[0-9]+", True),
@@ -77,35 +76,26 @@ def daemon_reliability_report(
 ) -> dict[str, object]:
     """The native reliability report for ``guard_home``; raises without the native runtime."""
 
-    return _ask("reliability", guard_home, **_report_args(days, crash_reports_dir, processes=processes))
+    return _checked_manage_answer(
+        _daemon_manage(
+            "reliability",
+            guard_home,
+            args=_report_args(days, crash_reports_dir, processes=processes),
+        )
+    )
 
 
-def daemon_reliability_text_or_legacy(
-    guard_home: Path, *, days: int, crash_reports_dir: Path | None
-) -> str | dict[str, object]:
-    """Ask the selected executable for native text, or its original report if older."""
-
-    def capable(features: tuple[str, ...]) -> bool:
-        return _RELIABILITY_TEXT_FEATURE in features
-
-    use_text = False
-
-    def build_args(features: tuple[str, ...]) -> Mapping[str, object]:
-        nonlocal use_text
-        use_text = capable(features)
-        args = _report_args(days, crash_reports_dir, processes=True)
-        if use_text:
-            args["format"] = "text"
-        return args
-
+def daemon_reliability_text(guard_home: Path, *, days: int, crash_reports_dir: Path | None) -> str:
+    """Get the complete native text from a versioned, verified report helper."""
     answer = _daemon_manage(
         "reliability",
         guard_home,
-        args_with_features=build_args,
-        output_limit=lambda features: _RELIABILITY_TEXT_LIMIT if capable(features) else _MANAGE_OUTPUT_LIMIT,
+        args={**_report_args(days, crash_reports_dir, processes=True), "format": "text"},
+        output_limit=_RELIABILITY_TEXT_LIMIT,
+        extra_features=(_RELIABILITY_TEXT_FEATURE,),
     )
-    if answer is None or not use_text:
-        return _checked_manage_answer(answer)
+    if answer is None:
+        raise RuntimeError("Guard daemon management requires the native runtime.")
     if answer.keys() == {"schema", "text"} and answer["schema"] == _RELIABILITY_TEXT_FEATURE:
         text = answer["text"]
         if isinstance(text, str) and _complete_text(text, days=days):

@@ -280,6 +280,13 @@ fn post_tool_policy(
                     &harness,
                     &tool,
                 ) || super::browser::routine_browser_output(snapshot, request, &harness, &tool)
+                    || super::own_tools::output(
+                        snapshot,
+                        request,
+                        &harness,
+                        &tool,
+                        execution_environment,
+                    )
             });
     // As on the call, the allow is the review a `review` unknown-publisher
     // setting asks for; a stronger setting still holds.

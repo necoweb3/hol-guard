@@ -35,11 +35,23 @@ fn missing(error: &io::Error, errors: ExistsErrors) -> bool {
     error.kind() == io::ErrorKind::NotFound
 }
 
+#[cfg(test)]
 pub(crate) fn observes(
     raw: Option<&serde_json::Value>,
     cwd: &Path,
     user_home: Option<&Path>,
     errors: ExistsErrors,
+) -> Result<StoredSkillObservation, StoredExportError> {
+    observes_with_username(raw, cwd, user_home, None, None, errors, None)
+}
+pub(crate) fn observes_with_username(
+    raw: Option<&serde_json::Value>,
+    cwd: &Path,
+    user_home: Option<&Path>,
+    username: Option<&str>,
+    drive_cwd: Option<&Path>,
+    errors: ExistsErrors,
+    codec: Option<&super::aibom_stored_export_batch::scalar_codec::ScalarCodec>,
 ) -> Result<StoredSkillObservation, StoredExportError> {
     let Some(raw) = raw.and_then(serde_json::Value::as_str).filter(|raw| {
         !raw.trim_matches(|character: char| {
@@ -49,36 +61,90 @@ pub(crate) fn observes(
     }) else {
         return Ok(StoredSkillObservation::NotApplicable);
     };
-    let spelling = expand(raw, user_home)?;
-    let observed = if spelling.is_absolute() {
-        spelling.clone()
-    } else if cwd.is_absolute()
-        && !spelling.has_root()
-        && !matches!(spelling.components().next(), Some(Component::Prefix(_)))
-    {
-        cwd.join(&spelling)
-    } else {
-        // Never consult the resident's incidental current drive or directory.
-        return Err(StoredExportError::SkillPathUnavailable);
-    };
+    let spelling = expand(raw, user_home, username, codec)?;
+    let observed = observed_path(&spelling, cwd, drive_cwd)?;
     if raw.contains('\0') {
         return Ok(StoredSkillObservation::Absent);
     }
-    match fs::metadata(observed) {
+    let actual = match codec {
+        Some(c) => match c.filesystem_path(&observed)? {
+            Some(p) => p,
+            None => return Ok(StoredSkillObservation::Absent),
+        },
+        None => observed,
+    };
+    match fs::metadata(actual) {
         Ok(_) => Ok(StoredSkillObservation::Present(spelling)),
         Err(error) if missing(&error, errors) => Ok(StoredSkillObservation::Absent),
         Err(_) => Err(StoredExportError::SkillPathUnavailable),
     }
 }
 
-fn expand(raw: &str, user_home: Option<&Path>) -> Result<PathBuf, StoredExportError> {
-    #[cfg(unix)]
-    if raw.starts_with("//") && !raw.starts_with("///") {
-        // Exactly two leading slashes are system-defined and pathlib keeps
-        // them. The sibling general helper normalizes them, so do not use it.
+pub(super) fn observed_path(
+    spelling: &Path,
+    cwd: &Path,
+    drive_cwd: Option<&Path>,
+) -> Result<PathBuf, StoredExportError> {
+    if spelling.is_absolute() {
+        return Ok(spelling.to_owned());
+    }
+    if !cwd.is_absolute() {
         return Err(StoredExportError::SkillPathUnavailable);
     }
-    let mut path = super::aibom_paths::py_path(raw);
+    #[cfg(windows)]
+    {
+        if let Some(Component::Prefix(prefix)) = spelling.components().next() {
+            let root = drive_cwd.ok_or(StoredExportError::SkillPathUnavailable)?;
+            let Some(Component::Prefix(root_prefix)) = root.components().next() else {
+                return Err(StoredExportError::SkillPathUnavailable);
+            };
+            if !root.is_absolute()
+                || !prefix
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&root_prefix.as_os_str().to_string_lossy())
+            {
+                return Err(StoredExportError::SkillPathUnavailable);
+            }
+            let mut path = root.to_owned();
+            path.extend(spelling.components().skip(1));
+            return Ok(path);
+        }
+        Ok(cwd.join(spelling))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = drive_cwd;
+        if spelling.has_root() || matches!(spelling.components().next(), Some(Component::Prefix(_)))
+        {
+            return Err(StoredExportError::SkillPathUnavailable);
+        }
+        Ok(cwd.join(spelling))
+    }
+}
+fn stored_spelling(raw: &str) -> PathBuf {
+    #[cfg(unix)]
+    if raw.starts_with("//") && !raw.starts_with("///") {
+        let mut out = PathBuf::from("//");
+        for component in Path::new(&raw[2..]).components() {
+            if !matches!(component, Component::CurDir) {
+                out.push(component.as_os_str())
+            }
+        }
+        return out;
+    }
+    #[cfg(windows)]
+    return super::aibom_paths::py_path(&raw.replace('/', "\\"));
+    #[cfg(not(windows))]
+    super::aibom_paths::py_path(raw)
+}
+fn expand(
+    raw: &str,
+    user_home: Option<&Path>,
+    username: Option<&str>,
+    codec: Option<&super::aibom_stored_export_batch::scalar_codec::ScalarCodec>,
+) -> Result<PathBuf, StoredExportError> {
+    let mut path = stored_spelling(raw);
     if path.as_os_str().is_empty() {
         path.push(".");
     }
@@ -92,7 +158,16 @@ fn expand(raw: &str, user_home: Option<&Path>) -> Result<PathBuf, StoredExportEr
     let mut home = if name.is_empty() {
         user_home.map(Path::to_owned)
     } else {
-        named_home(name)
+        let home = named_home(name, user_home, username);
+        #[cfg(unix)]
+        let home = match (home, codec) {
+            (Some(actual), Some(codec)) => codec.encoded_path(&actual).map(PathBuf::from),
+            (home, None) => home,
+            (None, Some(_)) => None,
+        };
+        #[cfg(not(unix))]
+        let _ = codec;
+        home
     }
     .ok_or(StoredExportError::SkillPathUnavailable)?;
     home.extend(components);
@@ -100,15 +175,25 @@ fn expand(raw: &str, user_home: Option<&Path>) -> Result<PathBuf, StoredExportEr
 }
 
 #[cfg(unix)]
-fn named_home(name: &str) -> Option<PathBuf> {
+fn named_home(name: &str, _user_home: Option<&Path>, _username: Option<&str>) -> Option<PathBuf> {
     // Same system user lookup as the caller's POSIX expanduser.
     nix::unistd::User::from_name(name).ok()??.dir.into()
 }
 
-#[cfg(not(unix))]
-fn named_home(_name: &str) -> Option<PathBuf> {
-    // A Windows user's profile may not be a sibling of the current profile.
-    // Until the caller binds the Windows expansion, defer rather than guess.
+#[cfg(windows)]
+fn named_home(name: &str, user_home: Option<&Path>, username: Option<&str>) -> Option<PathBuf> {
+    let home = user_home?;
+    let current = username?;
+    if name == current {
+        return Some(home.to_owned());
+    }
+    if home.file_name()?.to_str()? != current {
+        return None;
+    }
+    Some(home.parent()?.join(name))
+}
+#[cfg(not(any(unix, windows)))]
+fn named_home(_: &str, _: Option<&Path>, _: Option<&str>) -> Option<PathBuf> {
     None
 }
 
@@ -176,4 +261,59 @@ fn caller_version_controls_non_missing_stat_errors() {
     assert!(!missing(&deny, ExistsErrors::Selective));
     assert!(missing(&deny, ExistsErrors::NotPresent));
     assert!(missing(&absent, ExistsErrors::Selective));
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_caller_path_spellings_are_resolved_without_network_or_stat() {
+    let cwd = Path::new(r"D:\work");
+    let home = Path::new(r"C:\Users\current");
+    let drive = Path::new(r"C:\drive");
+    for (raw, expected) in [
+        (r"~another\notes.md", r"C:\Users\another\notes.md"),
+        (r"C:notes.md", r"C:\drive\notes.md"),
+        (r"\notes.md", r"D:\notes.md"),
+        (r"~\notes.md", r"C:\Users\current\notes.md"),
+        (r"C:\Sample\notes.md", r"C:\Sample\notes.md"),
+        ("notes.md", r"D:\work\notes.md"),
+        (
+            "//example-host/share/notes.md",
+            r"\\example-host\share\notes.md",
+        ),
+        (
+            r"\\example-host/share/notes.md",
+            r"\\example-host\share\notes.md",
+        ),
+        (
+            r"\\example-host\share\notes.md",
+            r"\\example-host\share\notes.md",
+        ),
+        ("C:/Example/notes.md", r"C:\Example\notes.md"),
+    ] {
+        let spelling = expand(raw, Some(home), Some("current"), None).unwrap();
+        assert_eq!(
+            observed_path(&spelling, cwd, Some(drive)).unwrap(),
+            Path::new(expected),
+            "{raw}"
+        );
+    }
+    let spelling = expand(r"C:notes.md", Some(home), Some("current"), None).unwrap();
+    assert!(observed_path(&spelling, cwd, None).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn named_profile_expansion_preserves_cpython_case_checks() {
+    let home = Path::new(r"C:\Users\Alice");
+    assert_eq!(
+        named_home("alice", Some(home), Some("alice")),
+        Some(home.to_owned())
+    );
+    for name in ["Alice", "ALICE", "bob"] {
+        assert_eq!(named_home(name, Some(home), Some("alice")), None);
+    }
+    assert_eq!(
+        named_home("bob", Some(home), Some("Alice")),
+        Some(PathBuf::from(r"C:\Users\bob"))
+    );
 }

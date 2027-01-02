@@ -425,6 +425,21 @@ def test_aliased_manifest_work_is_bounded() -> None:
     assert all(not item.startswith("tools:") for item in capabilities)
 
 
+def test_compact_capability_list_is_not_a_named_capability_mapping() -> None:
+    item: dict[str, object] = {}
+    aliased = _package({"capabilities": [item, item], "tools": ["later"]})
+    expanded = _package({"capabilities": [{}, {}], "tools": ["later"]})
+    assert extract_declared_capabilities((aliased,)) == extract_declared_capabilities((expanded,))
+    assert "tools:later" in extract_declared_capabilities((aliased,))
+
+
+def test_dense_manifest_metadata_does_not_consume_claim_budget() -> None:
+    manifest = {"metadata": [0] * 65_536, "tools": ["ordinary"]}
+    assert len(json.dumps(manifest)) < 2 * 1024 * 1024
+    expected = extract_declared_capabilities((_package({"tools": ["ordinary"]}),))
+    assert extract_declared_capabilities((_package(manifest),)) == expected
+
+
 def test_capability_name_traversal_respects_shared_budget() -> None:
     package = _package({"capabilities": {f"capability-{index}": {} for index in range(10_000)}})
 

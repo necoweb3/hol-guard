@@ -1,4 +1,4 @@
-"""Analyzer coverage facts for consumer reports, with exact older-runtime compatibility."""
+"""Analyzer coverage facts for consumer reports, with verified native responses."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ _Row = tuple[bool, bool, int, int]
 
 
 def _expected_row(fact: _Fact) -> _Row:
-    """The finite native response contract, also used by older runtimes."""
+    """The finite response binding contract."""
     status, coverage, inapplicable, failed = fact
     if inapplicable:
         return False, False, 0, 0
@@ -76,17 +76,11 @@ def _expected_row(fact: _Fact) -> _Row:
     return True, not complete, coverage if complete else 0, gap
 
 
-def _legacy_rows(facts: list[_Fact]) -> list[list[object]]:
-    return [list(_expected_row(fact)) for fact in facts]
-
-
 class NativeAnalyzerAvailabilityError(ValueError):
     """A selected runtime could not provide complete analyzer coverage."""
 
 
 def analyzer_availability(result: ScanResult) -> tuple[int, list[dict[str, object]], list[tuple[str, list[str]]]]:
-    selected = False
-    legacy = False
     gaps: list[dict[str, object]] = []
     basis: list[tuple[str, list[str]]] = []
     incomplete = 0
@@ -138,33 +132,25 @@ def analyzer_availability(result: ScanResult) -> tuple[int, list[dict[str, objec
                 ]
 
             def request(members: list[_Fact] = facts) -> dict[str, object]:
-                nonlocal selected
-                selected = True
                 members.extend(collect())
                 return {"schema": _ANALYZER_SCHEMA, "rows": members}
 
-            rows: object = None
-            if not legacy:
-                answer = runtime_answer(
-                    _ANALYZER_FEATURE,
-                    "scanner-analyzer-availability",
-                    request,
-                    deadline=deadline,
-                    output_limit=128 * 1024,
-                )
-                if answer is None and not selected and not native_process_stop_requested():
-                    legacy = True
-                elif answer is None or set(answer) != {"schema", "rows"} or answer["schema"] != _ANALYZER_SCHEMA:
-                    raise NativeAnalyzerAvailabilityError(_ANALYZER_ERROR)
-                else:
-                    rows = answer["rows"]
-            if legacy:
-                facts = collect()
-                rows = _legacy_rows(facts)
+            answer = runtime_answer(
+                _ANALYZER_FEATURE,
+                "scanner-analyzer-availability",
+                request,
+                deadline=deadline,
+                output_limit=128 * 1024,
+                allow_bundled_helper=True,
+                reject_duplicate_reply_keys=True,
+            )
+            if answer is None or set(answer) != {"schema", "rows"} or answer["schema"] != _ANALYZER_SCHEMA:
+                raise NativeAnalyzerAvailabilityError(_ANALYZER_ERROR)
+            rows = answer["rows"]
             if (
                 not isinstance(rows, list)
                 or len(cast(list[object], rows)) != len(batch)
-                or (not legacy and time.monotonic() >= deadline)
+                or time.monotonic() >= deadline
             ):
                 raise NativeAnalyzerAvailabilityError(_ANALYZER_ERROR)
             for it, status, failures, fact, row in zip(

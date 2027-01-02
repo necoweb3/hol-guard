@@ -95,3 +95,10 @@ def isolated_environment(dll_directories: Callable[[], list[str]]) -> dict[str, 
         if dll_path:
             environment["PATH"] = dll_path
     return environment
+
+
+def omit_opaque_home(environment: dict[str, str]) -> dict[str, str] | None:
+    """Only for native reads whose result is independent of ambient HOME."""
+    if sys.platform != "win32" and any(0xD800 <= ord(char) <= 0xDFFF for char in environment.get("HOME", "")):
+        return {key: value for key, value in environment.items() if key != "HOME"}
+    return None

@@ -34,8 +34,8 @@ pub use summaries::{
 #[path = "aibom_reporting/store_rows.rs"]
 mod store_rows;
 pub use store_rows::{
-    prepare_stored_export_row, StoredExportRedaction, StoredExportRowPlan, StoredSkillTrustWork,
-    _artifact_rows_from_store,
+    prepare_stored_export_row, prepare_stored_row, stored_export_identity, StoredExportRedaction,
+    StoredExportRowPlan, StoredSkillTrustWork, _artifact_rows_from_store,
 };
 
 #[path = "aibom_reporting/redaction.rs"]

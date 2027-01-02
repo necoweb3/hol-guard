@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
+from codex_plugin_scanner.guard.mdm import runtime_request
+from codex_plugin_scanner.models import ScanResult
 
 import codex_plugin_scanner
 from codex_plugin_scanner import score_registry
 from codex_plugin_scanner.guard import native_runtime
-from codex_plugin_scanner.guard.mdm import runtime_request
-from codex_plugin_scanner.models import ScanResult
+from tests import score_registry_historical_oracle as historical
 
 
 def assert_installed_score_decision(
@@ -31,7 +33,11 @@ def assert_installed_score_decision(
     assert status.identity.path.resolve() == selected_binary
     features = status.capabilities.features
     assert ("native-scanner-score-decision-v1" in features) == (kind == "current")
-    supports_dimensions = "native-scanner-score-dimensions-v1" in features
+    helper = native_runtime.native_bundled_helper_status(deadline_monotonic=time.monotonic() + 5)
+    assert helper.available and helper.compatible and helper.identity and helper.manifest and helper.capabilities
+    assert "native-scanner-score-decision-v1" in helper.capabilities.features
+    assert helper.identity.sha256 == helper.manifest.runtime_sha256
+    target = selected_binary if kind == "current" else helper.identity.path.resolve()
     result = ScanResult(100, "A", (), "2026-12-30T00:00:00Z", "synthetic")
     coverage: score_registry.ScoreCoverage = {
         "applicableCheckCount": 2,
@@ -47,8 +53,8 @@ def assert_installed_score_decision(
         "analyzerGaps": [],
     }
 
-    def evaluate():
-        return score_registry.evaluate_security_score(
+    def evaluate(registry=score_registry):
+        return registry.evaluate_security_score(
             result,
             security_result=None,
             coverage=coverage,
@@ -64,14 +70,14 @@ def assert_installed_score_decision(
 
     with monkeypatch.context() as prior:
         prior.setattr(runtime_request, "runtime_answer", lambda *args, **kwargs: None)
-        expected = evaluate()
+        expected = evaluate(historical)
     assert expected["safetyGate"] == "review"
     calls = []
     original = native_runtime._run_native_process
 
     def observe(path, args, **kwargs):
         if args == ("scanner-score-dimensions", "--stdin"):
-            assert Path(path).resolve() == selected_binary
+            assert Path(path).resolve() == target
             payload = kwargs["input_text"]
             assert "synthetic" not in payload and "a" * 40 not in payload and "b" * 64 not in payload
             request = json.loads(payload)
@@ -81,8 +87,6 @@ def assert_installed_score_decision(
     with monkeypatch.context() as current:
         current.setattr(native_runtime, "_run_native_process", observe)
         assert evaluate() == expected
-    if supports_dimensions:
-        [request] = calls
-        assert ("decision" in request) == (kind == "current")
-    else:
-        assert calls == []
+    [request] = calls
+    assert "decision" in request
+    assert native_runtime.native_runtime_status().identity.path.resolve() == selected_binary

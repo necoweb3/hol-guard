@@ -8,11 +8,10 @@ import os
 import re
 import secrets
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
 
 from . import __version__
 from ._scanner_commands import _scan_with_policy
@@ -21,9 +20,15 @@ from .action_policy_inputs import read_release_baseline, with_action_policy
 from .action_report_native import NativeActionReportError
 from .action_scan_reports import action_report_findings, prepare_action_scan_reports
 from .action_verify_report import prepare_verify_report
-from .checks.deepseek_harness import DSH_VALIDATION_UNAVAILABLE, dsh_validation_unavailable
+from .checks.deepseek_harness import (
+    DSH_VALIDATION_UNAVAILABLE,
+    dsh_validation_unavailable,
+)
 from .config import ConfigError, load_scanner_config
-from .contributor_review import NativeContributorReviewUnavailableError, contributor_review_lines
+from .contributor_review import (
+    NativeContributorReviewUnavailableError,
+    contributor_review_lines,
+)
 from .github_reporting import (
     ScanQualitySignals,
     build_scan_pr_comment_body,
@@ -34,9 +39,19 @@ from .github_reporting import (
     should_manage_pr_comment,
     upsert_pr_comment,
 )
-from .guard_coverage_bridge import build_guard_coverage_presentation, guard_coverage_markdown_lines
+from .guard.mdm.runtime_request import runtime_answer
+from .guard_coverage_bridge import (
+    build_guard_coverage_presentation,
+    guard_coverage_markdown_lines,
+)
 from .hol_ci_report import publish_ci_report, report_folder
-from .models import GRADE_LABELS, SEVERITY_ORDER, Finding, max_severity
+from .models import GRADE_LABELS, Finding, max_severity
+from .native_capability_projection import _encode
+from .native_report_render import (
+    NativeReportUnavailableError,
+    decode_codepoints,
+    project,
+)
 from .pr_comment_projection import NativePrCommentProjectionError
 from .quality_artifact import build_quality_artifact, write_quality_artifact
 from .quality_artifact_verification import QualityArtifactProjectionError
@@ -162,93 +177,67 @@ def _build_scan_args(
     )
 
 
-def _render_lint_output(result, *, output_format: str, profile: str, policy_pass: bool) -> str:
-    if output_format == "json":
-        payload = {
-            "profile": profile,
-            "policy_pass": policy_pass,
-            "effective_score": result.score,
-            "findings": [
-                {
-                    "rule_id": finding.rule_id,
-                    "severity": finding.severity.value,
-                    "category": finding.category,
-                    "title": finding.title,
-                    "description": finding.description,
-                }
-                for finding in result.findings
-            ],
+def _action_presentation(kind: str, **facts: object) -> object:
+    packed = _encode({"op": "action_summary", "kind": kind, **facts})
+    if not isinstance(packed, dict):
+        raise NativeReportUnavailableError("invalid native Action report facts")
+    return project(packed, runtime_answer)
+
+
+def _action_text(value: object) -> str:
+    return decode_codepoints(value, NativeReportUnavailableError("invalid native Action report text"))
+
+
+def _action_lines(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise NativeReportUnavailableError("invalid native Action report lines")
+    return tuple(_action_text(line) for line in value)
+
+
+def _lint_facts(finding: Finding) -> dict[str, object]:
+    return {
+        "rule_id": finding.rule_id,
+        "severity": finding.severity.value,
+        "category": finding.category,
+        "title": finding.title,
+        "description": finding.description,
+    }
+
+
+def _summary_findings(findings: tuple[Finding, ...]) -> list[dict[str, object]]:
+    guidance = {
+        rule: (get_rule_docs_url(rule), get_rule_safe_example(rule))
+        for rule in dict.fromkeys(f.rule_id for f in findings)
+    }
+    return [
+        {
+            **_lint_facts(f),
+            "source": f.source,
+            "file_path": f.file_path,
+            "line_number": f.line_number,
+            "remediation": f.remediation,
+            "docs": guidance[f.rule_id][0],
+            "example": guidance[f.rule_id][1],
         }
-        return json.dumps(payload, indent=2)
-    lines = [f"Lint profile: {profile} | policy_pass={policy_pass} | effective_score={result.score}"]
-    for finding in result.findings:
-        lines.append(f"- {finding.rule_id} [{finding.severity.value}] {finding.title}")
-    return "\n".join(lines)
+        for f in findings
+    ]
 
 
-def _escape_step_summary_text(value: str) -> str:
-    """Normalize scanner-controlled text before embedding it in GitHub-flavored Markdown."""
-
-    text = " ".join(value.split())
-    for character in ("\\", "`", "*", "_", "[", "]", "<", ">"):
-        text = text.replace(character, f"\\{character}")
-    return text
+def _render_lint_output(result, *, output_format: str, profile: str, policy_pass: bool) -> str:
+    return _action_text(
+        _action_presentation(
+            "lint",
+            format=output_format,
+            profile=profile,
+            policy_pass=policy_pass,
+            score=result.score,
+            findings=[_lint_facts(f) for f in result.findings],
+        )
+    )
 
 
 def _build_findings_summary_lines(findings: tuple[Finding, ...]) -> tuple[str, ...]:
-    """Render complete, deterministic finding details for the Actions job summary."""
-
-    ordered_findings = sorted(
-        findings,
-        key=lambda finding: (
-            -SEVERITY_ORDER[finding.severity],
-            finding.rule_id,
-            finding.file_path or "",
-            finding.line_number or 0,
-        ),
-    )
-    lines = ["", "### Finding details", ""]
-    if not ordered_findings:
-        lines.append("No findings detected.")
-        return tuple(lines)
-
-    examples: set[str] = set()
-    for index, finding in enumerate(ordered_findings, start=1):
-        title = _escape_step_summary_text(finding.title)
-        rule_id = _escape_step_summary_text(finding.rule_id)
-        category = _escape_step_summary_text(finding.category)
-        source = _escape_step_summary_text(finding.source)
-        description = _escape_step_summary_text(finding.description)
-        remediation = "Not provided."
-        if finding.remediation:
-            remediation = _escape_step_summary_text(finding.remediation)
-        location = "Not provided."
-        if finding.file_path:
-            raw_location = finding.file_path
-            if finding.line_number is not None:
-                raw_location = f"{raw_location}:{finding.line_number}"
-            location = _escape_step_summary_text(raw_location)
-
-        lines.extend(
-            [
-                f"#### {index}. {finding.severity.value.upper()} - {title}",
-                "",
-                f"- Rule ID: {rule_id} · [Rule guidance]({get_rule_docs_url(finding.rule_id)})",
-                f"- Category: {category}",
-                f"- Source: {source}",
-                f"- Location: {location}",
-                f"- Description: {description}",
-                f"- Remediation: {remediation}",
-            ]
-        )
-        if len(examples) < 10 and finding.rule_id not in examples:
-            example = get_rule_safe_example(finding.rule_id)
-            if example:
-                examples.add(finding.rule_id)
-                lines.append(f"- Safe example: {_escape_step_summary_text(example)}")
-        lines.append("")
-    lines.append("After the fix, push the change and check the new scan on that commit.")
-    return tuple(lines)
+    return _action_lines(_action_presentation("findings", findings=_summary_findings(findings)))
 
 
 HOL_PLUGINS_CONNECT_URL = "https://hol.org/plugins/connect"
@@ -281,31 +270,10 @@ def _preflight_folder(plugin_dir: str) -> str:
 
 
 def _build_publish_hint_lines(repository: str, plugin_dir: str = "") -> list[str]:
-    query = urlencode(
-        {
-            "repo": repository,
-            "utm_source": "hol-scanner-action",
-            "utm_medium": "job-summary",
-        }
-    )
-    preflight_params = {"repo": repository}
     folder = _preflight_folder(plugin_dir)
-    if folder:
-        preflight_params["path"] = folder
-    preflight_params.update({"utm_source": "hol-scanner-action", "utm_medium": "job-summary"})
-    preflight_query = urlencode(preflight_params)
-    return [
-        "",
-        "### Publish on HOL Plugins",
-        "",
-        f"Find this repository's HOL Plugins listing, claim it free and add a live trust badge: "
-        f"[{HOL_PLUGINS_CONNECT_URL}]({HOL_PLUGINS_CONNECT_URL}?{query})",
-        "",
-        f"Check it against the Claude, Codex and Cursor plugin directory submission rules before you submit: "
-        f"[{HOL_PLUGINS_PREFLIGHT_URL}]({HOL_PLUGINS_PREFLIGHT_URL}?{preflight_query})",
-        "",
-        "Shown for public repositories only. Set `publish_hint: false` to hide it.",
-    ]
+    repository.encode("utf-8")
+    folder.encode("utf-8")
+    return list(_action_lines(_action_presentation("hint", repository=repository, folder=folder)))
 
 
 def _build_step_summary_lines(
@@ -333,61 +301,42 @@ def _build_step_summary_lines(
     release_line: str | None = None,
     scan_failure: str | None = None,
 ) -> tuple[str, ...]:
-    lines = ["## HOL AI Plugin Scanner", "", f"- Mode: {mode}"]
-    lines.append(f"- Scope: {scope}")
-    if scan_failure:
-        lines.append(f"- Scan incomplete: {scan_failure}")
-    if local_plugin_count is not None:
-        lines.append(f"- Local plugins scanned: {local_plugin_count}")
-    if skipped_target_count is not None:
-        lines.append(f"- Skipped marketplace entries: {skipped_target_count}")
-    if score:
-        lines.append(f"- Score: {score}/100")
-    if grade:
-        lines.append(f"- Grade: {grade} - {grade_label}")
-    if max_severity and scan_failure is None:
-        lines.append(f"- Max severity: {max_severity}")
-    if findings_total:
-        lines.append(f"- Findings: {findings_total}")
-    if verify_pass is not None:
-        lines.append(f"- Verification pass: {'yes' if verify_pass else 'no'}")
-    lines.append(f"- Submission eligible: {'yes' if submission_eligible else 'no'}")
-    if release_line:
-        lines.append(release_line)
-    if quality_signals is not None:
-        if quality_signals.score_delta:
-            lines.append(f"- Adjustment to raw score: {quality_signals.score_delta:+d} points")
-        lines.append(f"- Check coverage: {quality_signals.check_coverage_percent}%")
-        lines.append(f"- Points earned: {quality_signals.points_covered}/{quality_signals.points_available}")
-        lines.append(f"- Confidence: {quality_signals.confidence}")
-        lines.append(f"- Evidence freshness: {quality_signals.freshness}")
-        lines.append(f"- Evidence age: {quality_signals.evidence_age}")
-        if quality_signals.first_remediation:
-            lines.append(f"- First remediation: {_escape_step_summary_text(quality_signals.first_remediation)}")
-    if report_path:
-        lines.append("- Report: see the `report_path` output")
-    if registry_payload_path:
-        lines.append("- Registry payload: see the `registry_payload_path` output")
-    if submission_issues:
-        lines.append(f"- Submission issues: {', '.join(issue.url for issue in submission_issues)}")
-    if mode in {"scan", "lint", "submit"}:
-        if findings is None:
-            lines.extend(("", "### Findings", "", "Finding details could not be prepared."))
-        else:
-            lines.extend(_build_findings_summary_lines(findings))
-            lines.extend(contributor_review_lines(findings))
-    if guard_coverage_markdown is not None:
-        lines.extend(["", *guard_coverage_markdown])
-    elif guard_coverage is not None:
-        lines.extend(["", *guard_coverage_markdown_lines(guard_coverage)])
+    details = mode in {"scan", "lint", "submit"} and findings is not None
+    folder = ""
     if publish_hint_repository and mode != "submit" and scan_failure is None:
-        lines.extend(
-            _build_publish_hint_lines(
-                publish_hint_repository,
-                publish_hint_plugin_dir if scope == "plugin" else "",
-            )
+        folder = _preflight_folder(publish_hint_plugin_dir if scope == "plugin" else "")
+        publish_hint_repository.encode("utf-8")
+        folder.encode("utf-8")
+    coverage = guard_coverage_markdown
+    if coverage is None and guard_coverage is not None:
+        coverage = guard_coverage_markdown_lines(guard_coverage)
+    return _action_lines(
+        _action_presentation(
+            "summary",
+            mode=mode,
+            scope=scope,
+            score=score,
+            grade=grade,
+            grade_label=grade_label,
+            max_severity=max_severity,
+            findings_total=findings_total,
+            has_report_path=bool(report_path),
+            has_registry_payload_path=bool(registry_payload_path),
+            issues=[issue.url for issue in submission_issues],
+            submission_eligible=submission_eligible,
+            verify_pass=verify_pass,
+            local_plugin_count=local_plugin_count,
+            skipped_target_count=skipped_target_count,
+            scan_failure=scan_failure,
+            release_line=release_line,
+            quality=asdict(quality_signals) if quality_signals is not None else None,
+            findings=_summary_findings(findings) if details and findings is not None else None,
+            contributor_lines=contributor_review_lines(findings) if details and findings is not None else (),
+            coverage_lines=coverage,
+            repository=publish_hint_repository,
+            folder=folder,
         )
-    return tuple(lines)
+    )
 
 
 def main() -> int:
@@ -510,12 +459,45 @@ def main() -> int:
     )
     include_annotations = bool(write_step_summary and step_summary_path) or send_scan_comment
 
-    def finish(return_code: int) -> int:
+    def finish(return_code: int, *, render_summary: bool = True, publish_comment: bool = True) -> int:
+        summary_lines = None
+        if render_summary and write_step_summary and step_summary_path:
+            try:
+                summary_lines = _build_step_summary_lines(
+                    mode=mode,
+                    score=output_values["score"],
+                    grade=output_values["grade"],
+                    grade_label=output_values["grade_label"],
+                    max_severity=output_values["max_severity"] or "none",
+                    findings_total=output_values["findings_total"],
+                    report_path=report_path_value,
+                    registry_payload_path=registry_payload_path_value,
+                    submission_issues=submission_issues,
+                    submission_eligible=submission_eligible,
+                    verify_pass=verify_pass_for_summary,
+                    scope=scan_scope,
+                    local_plugin_count=local_plugin_count,
+                    skipped_target_count=skipped_target_count,
+                    findings=summary_findings,
+                    publish_hint_repository=pr_comment_listing_repository,
+                    publish_hint_plugin_dir=plugin_dir,
+                    guard_coverage_markdown=summary_guard_coverage,
+                    quality_signals=summary_quality_signals,
+                    release_line=release_line,
+                    scan_failure=scan_failure,
+                )
+            except (
+                NativeReportUnavailableError,
+                NativeContributorReviewUnavailableError,
+            ) as error:
+                print(str(error), file=sys.stderr)
+                return_code = 2
+                publish_comment = False
         output_values["report_path"] = report_path_value
         output_values["registry_payload_path"] = registry_payload_path_value
         if pr_comment_mode == "off":
             output_values["pr_comment_status"] = "disabled"
-        elif manage_pr_comment:
+        elif manage_pr_comment and publish_comment:
             if github_api_url_error is not None:
                 print(
                     f"Warning: invalid GITHUB_API_URL: {github_api_url_error}",
@@ -544,33 +526,8 @@ def main() -> int:
                 output_values["pr_comment_status"] = "skipped"
         else:
             output_values["pr_comment_status"] = "skipped"
-        if write_step_summary and step_summary_path:
-            _write_step_summary(
-                step_summary_path,
-                _build_step_summary_lines(
-                    mode=mode,
-                    score=output_values["score"],
-                    grade=output_values["grade"],
-                    grade_label=output_values["grade_label"],
-                    max_severity=output_values["max_severity"] or "none",
-                    findings_total=output_values["findings_total"],
-                    report_path=report_path_value,
-                    registry_payload_path=registry_payload_path_value,
-                    submission_issues=submission_issues,
-                    submission_eligible=submission_eligible,
-                    verify_pass=verify_pass_for_summary,
-                    scope=scan_scope,
-                    local_plugin_count=local_plugin_count,
-                    skipped_target_count=skipped_target_count,
-                    findings=summary_findings,
-                    publish_hint_repository=pr_comment_listing_repository,
-                    publish_hint_plugin_dir=plugin_dir,
-                    guard_coverage_markdown=summary_guard_coverage,
-                    quality_signals=summary_quality_signals,
-                    release_line=release_line,
-                    scan_failure=scan_failure,
-                ),
-            )
+        if summary_lines is not None:
+            _write_step_summary(step_summary_path, summary_lines)
         output_values["action_exit_code"] = str(return_code)
         github_output = _read_env("GITHUB_OUTPUT")
         if github_output:
@@ -599,7 +556,15 @@ def main() -> int:
         scan = with_action_policy(lambda: _scan_with_policy(args, Path(plugin_dir).resolve()))
         if scan is None:
             return finish(1)
-        raw_result, result, resolved_profile, policy_eval, _effective_score, _config_path, _baseline_path = scan
+        (
+            raw_result,
+            result,
+            resolved_profile,
+            policy_eval,
+            _effective_score,
+            _config_path,
+            _baseline_path,
+        ) = scan
         if dsh_validation_unavailable(raw_result):
             # A partial DSH scan cannot publish even an otherwise high score:
             # consumers may accept advisory nonzero exits when a score exists.
@@ -626,7 +591,16 @@ def main() -> int:
                 source_revision=github_sha or None,
                 now=scan_now,
             )
-        except (NativeScoreDimensionsUnavailableError, NativeAnalyzerAvailabilityError) as error:
+        except NativeReportUnavailableError as error:
+            print(str(error), file=sys.stderr)
+            return finish(2, render_summary=False, publish_comment=False)
+        except NativePrCommentProjectionError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+        except (
+            NativeScoreDimensionsUnavailableError,
+            NativeAnalyzerAvailabilityError,
+        ) as error:
             return fail_score_report(error)
         scan_scope = getattr(result, "scope", "plugin")
         if scan_scope == "repository":
@@ -674,18 +648,31 @@ def main() -> int:
                     stage_release_line=stage_release_line,
                     coverage_presentation=coverage,
                 )
-            except (NativeActionReportError, NativeContributorReviewUnavailableError) as error:
+            except NativeReportUnavailableError as error:
+                print(str(error), file=sys.stderr)
+                return finish(2, render_summary=False, publish_comment=False)
+            except (
+                NativeActionReportError,
+                NativeContributorReviewUnavailableError,
+            ) as error:
                 print(str(error), file=sys.stderr)
                 return finish(2)
-            except (NativeScoreDimensionsUnavailableError, NativeAnalyzerAvailabilityError) as error:
+            except (
+                NativeScoreDimensionsUnavailableError,
+                NativeAnalyzerAvailabilityError,
+            ) as error:
                 return fail_score_report(error)
         elif mode == "lint":
-            rendered = _render_lint_output(
-                result,
-                output_format="json" if output_format not in {"json", "text"} else output_format,
-                profile=resolved_profile,
-                policy_pass=policy_eval.policy_pass,
-            )
+            try:
+                rendered = _render_lint_output(
+                    result,
+                    output_format="json" if output_format not in {"json", "text"} else output_format,
+                    profile=resolved_profile,
+                    policy_pass=policy_eval.policy_pass,
+                )
+            except NativeReportUnavailableError as error:
+                print(str(error), file=sys.stderr)
+                return finish(2, render_summary=False, publish_comment=False)
         else:
             if scan_scope != "plugin":
                 print(
@@ -705,8 +692,14 @@ def main() -> int:
                     resolved_profile,
                     raw_score=raw_result.score,
                 )
-            except (NativeScoreDimensionsUnavailableError, NativeAnalyzerAvailabilityError) as error:
+            except (
+                NativeScoreDimensionsUnavailableError,
+                NativeAnalyzerAvailabilityError,
+            ) as error:
                 return fail_score_report(error)
+            except NativeReportUnavailableError as error:
+                print(str(error), file=sys.stderr)
+                return finish(2, render_summary=False, publish_comment=False)
             except QualityArtifactProjectionError as error:
                 print(str(error), file=sys.stderr)
                 return finish(2)
@@ -740,10 +733,16 @@ def main() -> int:
                     source_revision=github_sha or None,
                     now=scan_now,
                 )
-            except NativePrCommentProjectionError as error:
+            except (
+                NativePrCommentProjectionError,
+                NativeReportUnavailableError,
+            ) as error:
                 print(str(error), file=sys.stderr)
                 return 2
-            except (NativeScoreDimensionsUnavailableError, NativeAnalyzerAvailabilityError) as error:
+            except (
+                NativeScoreDimensionsUnavailableError,
+                NativeAnalyzerAvailabilityError,
+            ) as error:
                 return fail_score_report(error)
 
         if sidecar is not None:
@@ -919,8 +918,14 @@ def main() -> int:
             skipped_target_count = len(verification.skipped_targets)
         try:
             verification_payload, rendered = prepare_verify_report(verification, output_format)
+        except NativeReportUnavailableError as error:
+            print(str(error), file=sys.stderr)
+            return finish(2, render_summary=False, publish_comment=False)
         except QualityArtifactProjectionError:
-            print("Verification report unavailable. Run verify locally for details.", file=sys.stderr)
+            print(
+                "Verification report unavailable. Run verify locally for details.",
+                file=sys.stderr,
+            )
             return finish(2)
         if manage_pr_comment and github_api_url_error is None and github_repository and github_token:
             try:
@@ -930,7 +935,10 @@ def main() -> int:
                     max_findings_to_render=pr_comment_max_findings,
                     listing_hint_repository=pr_comment_listing_repository,
                 )
-            except NativePrCommentProjectionError as error:
+            except (
+                NativePrCommentProjectionError,
+                NativeReportUnavailableError,
+            ) as error:
                 print(str(error), file=sys.stderr)
                 return 2
         verify_pass_for_summary = verification.verify_pass

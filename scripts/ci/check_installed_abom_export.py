@@ -9,12 +9,12 @@ import runpy
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from pathlib import Path
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
 from tempfile import mkdtemp
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -61,7 +61,7 @@ def _report_without_clock(output: str) -> dict[str, object]:
 
 def _check(root: Path, wheel: Path, cleanup: ExitStack) -> None:
     import codex_plugin_scanner
-    from codex_plugin_scanner.guard import native_aibom_stored_export
+    from codex_plugin_scanner.guard import native_aibom_stored_export, native_runtime
     from codex_plugin_scanner.guard.cli import abom_export
     from codex_plugin_scanner.guard.models import GuardArtifact
     from codex_plugin_scanner.guard.store import GuardStore
@@ -82,7 +82,7 @@ def _check(root: Path, wheel: Path, cleanup: ExitStack) -> None:
         for installed in (module, manifest_file, *trust_assets, Path(native_aibom_stored_export.__file__).resolve()):
             member = f"codex_plugin_scanner/{installed.relative_to(package).as_posix()}"
             assert installed.read_bytes() == archive.read(member), member
-    status = abom_export.native_runtime_status()
+    status = native_runtime.native_runtime_status()
     manifest, capabilities, identity = status.manifest, status.capabilities, status.identity
     assert status.mode == "auto" and status.available and status.compatible
     assert manifest is not None and capabilities is not None and identity is not None
@@ -92,6 +92,7 @@ def _check(root: Path, wheel: Path, cleanup: ExitStack) -> None:
     assert capabilities.runtime_version == manifest.package_version
     assert "abom-export-fragment-v1" in capabilities.features
     assert capabilities.features.count("native-aibom-stored-export-v1") == 1
+    assert capabilities.features.count("native-aibom-stored-export-v2") == 1
 
     # A CLI subprocess may leave a managed resident alive after its own
     # transport closes. Register authenticated cleanup before any fixture
@@ -122,25 +123,32 @@ def _check(root: Path, wheel: Path, cleanup: ExitStack) -> None:
     plain_json = _installed_subprocess(console, root, home, "--format", "json")
     calls: list[bool] = []
     refuse_second = False
-    real_call = abom_export._run_native_process
+    real_call = native_runtime._run_native_process  # pyright: ignore[reportPrivateUsage]
 
     def observe(
-        path: Path, args: tuple[str, ...], *, input_text: str, timeout_seconds: float, output_limit: int
+        path: Path,
+        args: tuple[str, ...],
+        *,
+        input_text: str,
+        timeout_seconds: float,
+        output_limit: int,
+        **kwargs: Any,
     ) -> str | None:
-        assert path == identity.path and args == ("abom-export-fragment", "--stdin")
+        if args != ("abom-export-fragment", "--stdin"):
+            return real_call(
+                path, args, input_text=input_text, timeout_seconds=timeout_seconds, output_limit=output_limit, **kwargs
+            )
+        assert path == identity.path
         assert marker not in input_text
         frame = json.loads(input_text)
         calls.append(frame["header"])
         result = real_call(
-            path, args, input_text=input_text, timeout_seconds=timeout_seconds, output_limit=output_limit
+            path, args, input_text=input_text, timeout_seconds=timeout_seconds, output_limit=output_limit, **kwargs
         )
         assert result
         return None if refuse_second and len(calls) == 2 else result
 
-    with (
-        patch.object(abom_export, "_run_native_process", observe),
-        patch.object(abom_export, "_legacy_payload", side_effect=AssertionError("installed legacy fallback")),
-    ):
+    with patch.object(native_runtime, "_run_native_process", observe):
         markdown = _console(console, home)
         assert markdown == plain_markdown
         assert markdown.startswith("# HOL Guard ABOM\n\n") and markdown.endswith("\n\n")
@@ -180,7 +188,7 @@ def _check_stored_aibom(console: Path, root: Path, *, large: bool = False) -> No
     if large:
         names.extend(f"sample-{index:02}" for index in range(7))
     present_names = [name for name in sorted(names) if name != "second"]
-    label = "ordinary synthetic evidence\n" * 7000 if large else "synthetic evidence"
+    label = "ordinary synthetic evidence\n" * 16000 if large else "synthetic evidence"
     for name in names:
         if name in present_names:
             (home / f"{name}.md").write_text("# A synthetic local note\n", encoding="utf-8")
@@ -202,7 +210,15 @@ def _check_stored_aibom(console: Path, root: Path, *, large: bool = False) -> No
 
     phases: list[object] = []
     enriched: list[str] = []
-    answer = native_aibom_stored_export._answer
+    answer = native_aibom_stored_export._answer  # pyright: ignore[reportPrivateUsage]
+    native_answer = native_aibom_stored_export.runtime_answer
+    complete_native_replies: list[int] = []
+
+    def observe_page(feature: str, command: str, wire: str, **kwargs: Any):
+        result = native_answer(feature, command, wire, **kwargs)
+        if result is not None and result.get("result") == "complete":
+            complete_native_replies.append(len(json.dumps(result).encode("utf-8")))
+        return result
 
     def observe(action: dict[str, object]) -> dict[str, object]:
         phases.append(action["kind"])
@@ -244,9 +260,8 @@ def _check_stored_aibom(console: Path, root: Path, *, large: bool = False) -> No
         patch.object(aibom_cli, "collect_aibom_snapshots", return_value=()),
         patch.object(aibom_cli, "_resolve_trust_attestation_context", return_value={}),
         patch.object(aibom_cli, "apply_local_trust_metadata", side_effect=trust),
-        patch.object(aibom_cli, "_artifact_rows_from_store", side_effect=AssertionError("legacy rows used")),
-        patch.object(native_aibom_stored_export, "_legacy", side_effect=AssertionError("legacy export used")),
         patch.object(native_aibom_stored_export, "_answer", observe),
+        patch.object(native_aibom_stored_export, "runtime_answer", observe_page),
     ):
         report = json.loads(invoke("json"))
         markdown = "" if large else invoke("markdown")
@@ -257,8 +272,9 @@ def _check_stored_aibom(console: Path, root: Path, *, large: bool = False) -> No
     assert all(row["versionInfo"]["label"] == label for row in rows if row["present"])
     assert all(row["present"] is True for row in store.list_inventory())
     if large:
-        assert len(label.encode("utf-8")) * len(present_names) > 1024 * 1024
-        assert phases.count("complete") > 1 and enriched == present_names
+        assert len(label.encode("utf-8")) * len(present_names) > 2 * 1024 * 1024
+        assert phases == ["prepare", "complete"] and enriched == present_names
+        assert len(complete_native_replies) == 1 and complete_native_replies[0] > 2 * 1024 * 1024
     else:
         assert "| first |" in markdown and "| second |" in markdown
         assert enriched == ["first", "first"]

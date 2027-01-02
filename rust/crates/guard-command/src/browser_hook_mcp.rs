@@ -152,6 +152,15 @@ pub fn cursor_hook_server(harness: &str, payload: &Value) -> Option<String> {
     cursor_launched_package(harness, payload.as_object()?)
 }
 
+/// The command line Cursor's `beforeMCPExecution` reports for the server it is about to call. Only
+/// the payload's own field is read: a `command` among the arguments is the agent's text.
+pub fn cursor_launch_command<'a>(harness: &str, payload: &'a Value) -> Option<&'a str> {
+    let root = payload.as_object()?;
+    cursor_mcp_event(harness, root)
+        .then(|| root.get("command")?.as_str())
+        .flatten()
+}
+
 fn cursor_launched_package(harness: &str, root: &Map<String, Value>) -> Option<String> {
     cursor_mcp_event(harness, root)
         .then(|| launched_package(text(root, &["command"])?))

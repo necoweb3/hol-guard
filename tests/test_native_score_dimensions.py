@@ -9,19 +9,20 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-
-from codex_plugin_scanner import action_runner, score_registry
 from codex_plugin_scanner.cli import main
 from codex_plugin_scanner.guard.mdm import runtime_request
 
-_FEATURE = "native-scanner-score-dimensions-v1"
+from codex_plugin_scanner import action_runner, score_registry
+
+_FEATURE = "native-scanner-score-decision-v1"
 
 
-def _prior_request(request: runtime_request.RequestWithFeatures) -> dict[str, object]:
-    # The existing tests exercise the exact older selected runtime wire.
-    assert isinstance(request, runtime_request.RequestWithFeatures)
-    facts = request.build((_FEATURE,))
-    assert isinstance(facts, dict)
+def _prior_request(request: Callable[[], dict[str, object]]) -> dict[str, object]:
+    # Native-only current report shape must be chosen even when a prior resident
+    # is installed; runtime_answer may use the verified bundled helper.
+    assert callable(request)
+    facts = request()
+    assert isinstance(facts, dict) and "decision" in facts
     return dict(facts)
 
 
@@ -60,7 +61,7 @@ def test_selected_score_failure_does_not_publish(
     def run(
         feature: str,
         command: str,
-        request: runtime_request.RequestWithFeatures,
+        request: Callable[[], dict[str, object]],
         **kwargs: object,
     ) -> dict[str, object] | None:
         if feature != _FEATURE:
@@ -70,11 +71,8 @@ def test_selected_score_failure_does_not_publish(
             raise RecursionError
         return {"weightedScore": False} if fault == "malformed" else None
 
-    def no_compat(**_kwargs: object) -> None:
-        pytest.fail("selected runtime must not fall back")
-
     monkeypatch.setattr(runtime_request, "runtime_answer", run)
-    monkeypatch.setattr(score_registry, "_legacy_score_dimensions", no_compat)
+    assert not hasattr(score_registry, "_legacy_score_dimensions")
     assert main([*_cli_args(tmp_path), "--output", str(report)]) == 2
     captured = capsys.readouterr()
     assert not captured.out
@@ -93,6 +91,7 @@ def test_selected_score_failure_does_not_publish(
         "critical",
         "high",
         "policy_pass",
+        "decision",
     }
     assert facts["revision"] is True and facts["digest"] is True
 
@@ -106,19 +105,17 @@ def test_native_score_cli_order_and_equivalence(
             pytest.fail("matching scanner score runtime required")
         pytest.skip("matching scanner score runtime unavailable")
 
-    def no_score_feature(feature: str, *args: object, **kwargs: object) -> dict[str, object] | None:
-        return None if feature == _FEATURE else original(feature, *args, **kwargs)
+    def historical_reply(feature: str, command: str, request, **kwargs):
+        if feature != _FEATURE:
+            return original(feature, command, request, **kwargs)
+        return _valid_score_reply(_prior_request(request))
 
     args = _cli_args(tmp_path)
     with monkeypatch.context() as old:
-        old.setattr(runtime_request, "runtime_answer", no_score_feature)
+        old.setattr(runtime_request, "runtime_answer", historical_reply)
         assert main(args) == 0
         compat = _decision(capsys.readouterr().out)
-
-    def no_compat(**_kwargs: object) -> None:
-        pytest.fail("matching runtime must produce dimensions")
-
-    monkeypatch.setattr(score_registry, "_legacy_score_dimensions", no_compat)
+    assert not hasattr(score_registry, "_legacy_score_dimensions")
     assert main(args) == 0
     assert _decision(capsys.readouterr().out) == compat
 
@@ -159,11 +156,27 @@ def _valid_score_reply(facts: dict[str, object]) -> dict[str, object]:
         reasons = ["score_capped_high_risk"]
     else:
         reasons = []
+    from codex_plugin_scanner.score_decision import DecisionFacts, project_decision
+
+    decision = project_decision(
+        cast(DecisionFacts, facts["decision"]),
+        effective_score=cast(int, facts["effective_score"]),
+        coverage=cast(int, facts["coverage"]),
+        revision=facts["revision"] is True,
+        digest=facts["digest"] is True,
+        runtime_verified=facts["runtime_verified"] is True,
+        critical=facts["critical"] is True,
+        high=facts["high"] is True,
+        policy_pass=facts["policy_pass"] is True,
+        release=False,
+        score_reasons=reasons,
+    )
     return {
         "schema": "guard.scanner-score-dimensions.v1",
         "scoreVersion": "security-score.v4",
         "weightedScore": total,
         "reasonCodes": reasons,
+        "decision": decision,
         "scoreDimensions": {
             key: {"score": score, "weight": weights[key], "evidence": label}
             for key, score, label in zip(score_registry.SCORE_DIMENSION_KEYS, scores, labels, strict=True)
@@ -173,12 +186,18 @@ def _valid_score_reply(facts: dict[str, object]) -> dict[str, object]:
 
 @pytest.mark.parametrize("field", [*score_registry.SCORE_DIMENSION_KEYS, "weightedScore"])
 def test_contradictory_native_score_is_not_published(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], field: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    field: str,
 ) -> None:
     original: Callable[..., dict[str, object] | None] = runtime_request.runtime_answer
 
     def run(
-        feature: str, command: str, request: runtime_request.RequestWithFeatures, **kwargs: object
+        feature: str,
+        command: str,
+        request: Callable[[], dict[str, object]],
+        **kwargs: object,
     ) -> dict[str, object] | None:
         if feature != _FEATURE:
             return original(feature, command, request, **kwargs)
@@ -202,12 +221,18 @@ def test_contradictory_native_score_is_not_published(
 
 @pytest.mark.parametrize("dimension", score_registry.SCORE_DIMENSION_KEYS)
 def test_noncanonical_evidence_label_rejects_whole_score(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], dimension: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dimension: str,
 ) -> None:
     original: Callable[..., dict[str, object] | None] = runtime_request.runtime_answer
 
     def run(
-        feature: str, command: str, request: runtime_request.RequestWithFeatures, **kwargs: object
+        feature: str,
+        command: str,
+        request: Callable[[], dict[str, object]],
+        **kwargs: object,
     ) -> dict[str, object] | None:
         if feature != _FEATURE:
             return original(feature, command, request, **kwargs)
@@ -225,7 +250,13 @@ def test_noncanonical_evidence_label_rejects_whole_score(
 
 @pytest.mark.parametrize(
     ("mode", "output_format", "refuse_at"),
-    [("scan", "json", 1), ("scan", "json", 2), ("scan", "markdown", 2), ("scan", "markdown", 3), ("submit", "json", 2)],
+    [
+        ("scan", "json", 1),
+        ("scan", "json", 2),
+        ("scan", "markdown", 2),
+        ("scan", "markdown", 3),
+        ("submit", "json", 2),
+    ],
 )
 def test_action_selected_score_refusal_preserves_report_and_sidecar(
     tmp_path: Path,
@@ -282,7 +313,10 @@ def test_action_selected_score_refusal_preserves_report_and_sidecar(
         monkeypatch.setattr(action_runner, "upsert_pr_comment", no_publication)
 
     def run(
-        feature: str, command: str, request: runtime_request.RequestWithFeatures, **kwargs: object
+        feature: str,
+        command: str,
+        request: Callable[[], dict[str, object]],
+        **kwargs: object,
     ) -> dict[str, object] | None:
         if feature != _FEATURE:
             return original(feature, command, request, **kwargs)

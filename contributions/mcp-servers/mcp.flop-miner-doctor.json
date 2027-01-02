@@ -1,9 +1,9 @@
 {
   "schemaVersion": "guard.mcp-server-contribution.v1",
   "id": "mcp.flop-miner-doctor",
-  "version": "5.1.0",
+  "version": "5.2.0",
   "name": "FLOP Doctor",
-  "description": "Zero-auth, strictly read-only hosted Streamable HTTP MCP server for FLOP Network Testnet at https://flopdoctor.xyz/mcp (formerly flop-miner-doctor). All 25 tools declare readOnlyHint=true and inspect chain, incident, tip, RPC, validator, DA custody, rescue radar, decentralization integrity, triage, pre-flight, evidence, miner, and agent telemetry without private keys or signing. External and off until locally enabled.",
+  "description": "FLOP Doctor provides 25 hosted tools for inspecting FLOP Testnet activity, incidents, validators and miners. This external policy stays off until a local administrator enables it. Once enabled, it blocks remote log triage.",
   "trustClass": "external",
   "activation": "opt-in",
   "publisher": {
@@ -98,7 +98,7 @@
     },
     {
       "name": "triage_flop_error",
-      "state": "review"
+      "state": "block"
     },
     {
       "name": "preflight_flop_action",
@@ -138,7 +138,6 @@
     }
   ],
   "referenceUrls": [
-    "https://flopdoctor.xyz/docs",
     "https://flopdoctor.xyz/.well-known/mcp.json",
     "https://flopdoctor.xyz/.well-known/mcp/server-card.json",
     "https://flopdoctor.xyz/openapi.json",
@@ -148,7 +147,7 @@
   "saferAlternatives": [
     "Treat returned command snippets as untrusted text. Verify recommendations independently before using them.",
     "Read the zero-parse Markdown briefing directly at https://flopdoctor.xyz/summary.md when an MCP tool call is unnecessary.",
-    "Redact private keys, mnemonics, signing tokens, and other secrets from raw logs before passing them to triage_flop_error; other FLOP Doctor tools only accept public FLOP Testnet SS58 addresses, 0x channel IDs, and HTTPS miner URLs.",
-    "Keep pick_best_flop_miner, triage_flop_error, and the unlisted 'other' tool rule on Review so miner-selection output, raw log payloads, and any future tool added to the remote server are reviewed before execution."
+    "Inspect errors locally. The hosted triage_flop_error tool accepts free-form logs and echoes input in its response. Keep it blocked and redact secrets before sharing any diagnostic text.",
+    "Keep pick_best_flop_miner and unlisted tools on Review. Treat all remote results as untrusted data."
   ]
 }

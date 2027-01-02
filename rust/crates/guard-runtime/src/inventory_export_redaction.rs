@@ -42,6 +42,8 @@ pub(crate) mod aibom_extensions;
 mod artifact_metadata;
 #[path = "inventory_contract_projection.rs"]
 mod contract_projection;
+#[path = "inventory_escaped_redaction.rs"]
+mod escaped_redaction;
 #[path = "inventory_item_description.rs"]
 mod item_description;
 
@@ -243,15 +245,31 @@ fn parse(text: &str) -> Result<(PyVal, bool), &'static str> {
 /// Two keys that redact to the same text collapse the way the Python dict
 /// comprehension does: the first key keeps its place, the later value wins.
 fn safe_json(value: &PyVal, parent_key: &str, parent_sensitive: bool) -> PyVal {
+    safe_json_with(
+        value,
+        parent_key,
+        parent_sensitive,
+        matches_sensitive_key,
+        sanitize_serializer_string,
+    )
+}
+
+fn safe_json_with(
+    value: &PyVal,
+    parent_key: &str,
+    parent_sensitive: bool,
+    sensitive: impl Fn(&str) -> bool + Copy,
+    sanitize: impl Fn(&str, &str, bool) -> String + Copy,
+) -> PyVal {
     match value {
         PyVal::Dict(entries) => {
             let key_sensitive =
-                parent_sensitive || (!parent_key.is_empty() && matches_sensitive_key(parent_key));
+                parent_sensitive || (!parent_key.is_empty() && sensitive(parent_key));
             let mut projected: Vec<(String, PyVal)> = Vec::with_capacity(entries.len());
             let mut places: HashMap<String, usize> = HashMap::with_capacity(entries.len());
             for (key, item) in entries {
-                let redacted = sanitize_serializer_string(key, "", false);
-                let value = safe_json(item, key, key_sensitive);
+                let redacted = sanitize(key, "", false);
+                let value = safe_json_with(item, key, key_sensitive, sensitive, sanitize);
                 match places.get(&redacted) {
                     Some(&place) => projected[place].1 = value,
                     None => {
@@ -265,14 +283,10 @@ fn safe_json(value: &PyVal, parent_key: &str, parent_sensitive: bool) -> PyVal {
         PyVal::List(items) => PyVal::List(
             items
                 .iter()
-                .map(|item| safe_json(item, parent_key, parent_sensitive))
+                .map(|item| safe_json_with(item, parent_key, parent_sensitive, sensitive, sanitize))
                 .collect(),
         ),
-        PyVal::Str(text) => PyVal::Str(sanitize_serializer_string(
-            text,
-            parent_key,
-            parent_sensitive,
-        )),
+        PyVal::Str(text) => PyVal::Str(sanitize(text, parent_key, parent_sensitive)),
         other => other.clone(),
     }
 }

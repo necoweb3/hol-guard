@@ -17,7 +17,9 @@
 //! required even when there are no overrides: the snapshot is saved before
 //! the sidecar, so a snapshot without one may be a publish that stopped
 //! between the two writes, and the overrides it was meant to carry are
-//! unknown. Anything missing, unreadable, malformed or unauthenticated proves
+//! unknown. A publish that leaves the postures as they were announces them for
+//! its snapshot beforehand (`posture_next`), and those hold until the sidecar
+//! is written. Anything missing, unreadable, malformed or unauthenticated proves
 //! nothing, so the bridge keeps denying.
 //!
 //! The snapshot's expiry is not checked. It bounds how long the daemon may
@@ -65,6 +67,9 @@ pub(crate) const POSTURE_RESIDENT_CONFIRMATION_FEATURE: &str =
 
 #[path = "hook_watch_posture_ack.rs"]
 mod posture_ack;
+#[path = "hook_watch_posture_next.rs"]
+mod posture_next;
+pub(crate) use posture_next::set_to_watch;
 #[path = "policy_snapshot_resident_confirmation.rs"]
 pub(crate) mod resident_confirmation;
 const POSTURES: [&str; 3] = ["protected", "extra_careful", "watch"];
@@ -97,25 +102,6 @@ pub(crate) struct PublicationPostures {
     watch_ends_at_us: Option<i64>,
 }
 
-impl PublicationPostures {
-    /// Vacate the previous sidecar's generation before changing its postures.
-    /// If publication stops between the two writes, it then cannot prove Watch.
-    pub(crate) fn generation_to_retire(&self, guard_home: &Path) -> Option<u64> {
-        let bytes = read_posture_bytes(guard_home, &guard_home.join(STATE_DIRECTORY))?;
-        let previous: Value = serde_json::from_slice(&bytes).ok()?;
-        if previous["schema"] != SIDECAR_SCHEMA {
-            return None;
-        }
-        let generation = previous["generation"].as_u64().filter(|value| *value > 0)?;
-        let expected = serde_json::to_value(self).ok()?;
-        let changed = expected
-            .as_object()?
-            .iter()
-            .any(|(name, value)| &previous[name] != value);
-        changed.then_some(generation)
-    }
-}
-
 pub(crate) fn plan_posture_retirement(input: &[u8]) -> Result<Value, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -144,13 +130,18 @@ pub(crate) fn harness_in_watch(guard_home: &Path, harness: &str) -> bool {
     let Some(snapshot) = authenticated_snapshot(&state_base, guard_home, &key) else {
         return false;
     };
-    let Some(sidecar) = read_sidecar(guard_home, &state_base) else {
+    let Some((sidecar, committed)) =
+        posture_next::postures_for(&snapshot, guard_home, &state_base, &key)
+    else {
         return false;
     };
     let Some(now_us) = now_us() else {
         return false;
     };
+    // Announced postures also need the settings to still say Watch: the
+    // publish that signed them may have read older ones.
     watch_for(&snapshot, &sidecar, harness, &key, now_us)
+        && (committed || set_to_watch(guard_home, harness))
 }
 
 fn now_us() -> Option<u64> {
@@ -241,26 +232,10 @@ pub(crate) fn commit_posture_command(input: &[u8]) -> Result<Value, String> {
         return Ok(serde_json::json!({"resident_changed": true}));
     }
     let invalid = || "native_policy_snapshot_posture_request_invalid".to_owned();
-    let to_timestamp = |timestamp| u64::try_from(timestamp).map_err(|_| invalid());
-    let mut sidecar = Sidecar {
-        schema: SIDECAR_SCHEMA.to_owned(),
-        generation: snapshot.generation,
-        policy_digest: snapshot.policy_digest.clone(),
-        harness_postures: request.postures.harness_postures,
-        harness_watch_ends_at_us: request
-            .postures
-            .harness_watch_ends_at_us
-            .into_iter()
-            .map(|(harness, deadline)| Ok((harness, to_timestamp(deadline)?)))
-            .collect::<Result<_, String>>()?,
-        watch_ends_at_us: request
-            .postures
-            .watch_ends_at_us
-            .map(to_timestamp)
-            .transpose()?,
-        mac: String::new(),
-    };
-    sidecar.mac = sidecar_mac(&sidecar, &key[..]).ok_or_else(invalid)?;
+    let sidecar = request
+        .postures
+        .signed(snapshot.generation, &snapshot.policy_digest, &key[..])
+        .ok_or_else(invalid)?;
     if read_sidecar(&request.guard_home, &state_base).is_some_and(|current| {
         sidecar_authentic(&current, &snapshot, &key[..]) && current.mac != sidecar.mac
     }) {
@@ -276,6 +251,7 @@ pub(crate) fn commit_posture_command(input: &[u8]) -> Result<Value, String> {
         "harness_postures",
         &request.guard_home,
     )?;
+    posture_next::withdraw_through(&request.guard_home, &state_base, &sidecar);
     let snapshot = current_snapshot()?;
     let now_us = now_us().ok_or_else(invalid)?;
     let mut published = Ok(());
@@ -422,13 +398,17 @@ pub(crate) fn watch_for(
 }
 
 fn sidecar_authentic(sidecar: &Sidecar, snapshot: &PolicySnapshotV3, key: &[u8]) -> bool {
-    let Some(expected) = sidecar_mac(sidecar, key) else {
-        return false;
-    };
-    sidecar.schema == SIDECAR_SCHEMA
-        && sidecar.generation == snapshot.generation
+    sidecar.generation == snapshot.generation
         && sidecar.policy_digest == snapshot.policy_digest
-        && crate::constant_time_eq(expected.as_bytes(), sidecar.mac.as_bytes())
+        && sidecar_genuine(sidecar, key)
+}
+
+/// Whether Guard signed `sidecar`, for whichever snapshot it names.
+fn sidecar_genuine(sidecar: &Sidecar, key: &[u8]) -> bool {
+    sidecar.schema == SIDECAR_SCHEMA
+        && sidecar_mac(sidecar, key).is_some_and(|expected| {
+            crate::constant_time_eq(expected.as_bytes(), sidecar.mac.as_bytes())
+        })
 }
 
 fn sidecar_mac(sidecar: &Sidecar, key: &[u8]) -> Option<String> {

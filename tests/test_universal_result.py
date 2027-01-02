@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
+
 from codex_plugin_scanner import score_registry
 from codex_plugin_scanner.guard.mdm import runtime_request
 from codex_plugin_scanner.models import (
@@ -187,6 +188,15 @@ def test_universal_gate_uses_unsuppressed_findings(
             return original_runtime(feature, *args, **kwargs)
 
         monkeypatch.setattr(runtime_request, "runtime_answer", score_version_fixture)
+        from tests import score_registry_historical_oracle as historical
+
+        monkeypatch.setattr(historical, "SECURITY_SCORE_VERSION", score_version)
+        monkeypatch.setattr(
+            historical,
+            "SCORE_DIMENSION_WEIGHTS",
+            {name: 100 if name == "packageProtocolConformance" else 0 for name in SCORE_DIMENSION_WEIGHTS},
+        )
+        monkeypatch.setattr(score_registry, "_score_dimensions", historical._score_dimensions)
         monkeypatch.setattr(score_registry, "SECURITY_SCORE_VERSION", score_version)
         monkeypatch.setattr(
             score_registry,

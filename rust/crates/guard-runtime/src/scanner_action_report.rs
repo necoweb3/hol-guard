@@ -1,10 +1,15 @@
 //! Portable scanner action report locations. Pure path projection only:
 //! no filesystem reads, checkout resolution, URI lookups, or report writes.
 
+use crate::pyjson::escaped_code_points;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
 
 pub(crate) const COMMAND: &str = "scanner-action-report-locations";
 pub(crate) const FEATURE: &str = "native-scanner-action-report-locations-v1";
+pub(crate) const TYPED_FEATURE: &str = "native-scanner-action-report-locations-v2";
+const TYPED_SCHEMA: &str = "guard.scanner-action-report-locations.v2";
 const SCHEMA: &str = "guard.scanner-action-report-locations.v1";
 const LIMIT: usize = 1024 * 1024;
 const MAX_LOCATIONS: usize = 8192;
@@ -17,6 +22,8 @@ struct Request {
     paths: Vec<Option<PathFacts>>,
     uri_prefix: Vec<String>,
     include_uri: bool,
+    #[serde(default)]
+    uri_windows: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -106,6 +113,32 @@ fn sarif_uri(relative: &str) -> String {
     encoded
 }
 
+fn typed_uri(relative: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    for point in escaped_code_points(relative) {
+        if let Some(c) = char::from_u32(point) {
+            let mut buf = [0; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        } else if (0xdc80..=0xdcff).contains(&point) {
+            bytes.push((point - 0xdc00) as u8);
+        } else {
+            return None; // urllib.quote(errors="surrogateescape") cannot encode this code unit.
+        }
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(bytes.len());
+    for byte in bytes {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+            encoded.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+    }
+    Some(encoded)
+}
+
 fn projected(
     root: &Root,
     path: Option<&PathFacts>,
@@ -136,7 +169,8 @@ pub(crate) fn run(input: &[u8]) -> Result<Vec<u8>, String> {
     }
     let request: Request = serde_json::from_slice(input)
         .map_err(|_| "scanner_action_report_request_invalid".to_owned())?;
-    if request.schema != SCHEMA {
+    let typed = request.schema == TYPED_SCHEMA;
+    if (request.schema != SCHEMA && !typed) || (typed != request.uri_windows.is_some()) {
         return Err("scanner_action_report_request_invalid".to_owned());
     }
     if request.paths.len() > MAX_LOCATIONS {
@@ -145,6 +179,27 @@ pub(crate) fn run(input: &[u8]) -> Result<Vec<u8>, String> {
     let prefix_weight: usize = request.uri_prefix.iter().map(|part| part.len() + 1).sum();
     if request.include_uri && prefix_weight.saturating_mul(request.paths.len()) > LIMIT / 3 {
         return limit();
+    }
+    if typed {
+        if request.uri_prefix.iter().any(|part| part == "..") {
+            return Err("scanner_action_report_request_invalid".into());
+        }
+        let locations = request.paths.iter().map(|item| {
+            let relative = item.as_ref().and_then(|facts|location(&request.root,facts)).map(|value| if request.root.folded.is_some() && escaped_code_points(&value).nth(1)==Some(u32::from(':')) {format!("./{value}")} else {value});
+            let uri = relative.as_ref().filter(|_|request.include_uri).and_then(|value|{
+                let scoped = if request.uri_prefix.is_empty(){if request.uri_windows == Some(true) {value.to_owned()} else {value.strip_prefix("./").unwrap_or(value).to_owned()}}else if value=="."{request.uri_prefix.join("/")}else{format!("{}/{}",request.uri_prefix.join("/"),value.strip_prefix("./").unwrap_or(value))};
+                typed_uri(&scoped)
+            });
+            json!({"relative":relative.map(|value|escaped_code_points(&value).collect::<Vec<_>>()),"uri":uri})
+        }).collect::<Vec<_>>();
+        let result = json!({"schema":TYPED_SCHEMA,"result":"locations","locations":locations,
+            "request_sha256":format!("{:x}",Sha256::digest(input))});
+        let bytes =
+            serde_json::to_vec(&result).map_err(|_| "scanner_action_report_encode".to_owned())?;
+        if bytes.len() > LIMIT {
+            return limit();
+        }
+        return Ok(bytes);
     }
     let locations = request
         .paths
@@ -231,5 +286,28 @@ mod tests {
             sarif_uri("docs/sample #%;.md"),
             "docs/sample%20%23%25%3B.md"
         );
+    }
+    #[test]
+    fn typed_locations_bind_surrogateescape_and_windows_dot_path() {
+        let marker = crate::pyjson::SURROGATE_ESCAPE;
+        let encoded = format!("byte-{marker}{}", char::from_u32(0xf0000 + 0x4ff).unwrap());
+        let request = json!({
+            "schema":TYPED_SCHEMA,
+            "root":{"parts":["C:\\","root"],"absolute":true,"folded":["c:\\","root"]},
+            "paths":[{"parts":[encoded],"folded":[encoded],"absolute":false,"windows_anchored":false},
+                      {"parts":["C:relative"],"folded":["c:relative"],"absolute":false,"windows_anchored":false}],
+            "uri_prefix":[],"include_uri":true,"uri_windows":true
+        });
+        let raw = serde_json::to_vec(&request).unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&run(&raw).unwrap()).unwrap();
+        assert_eq!(
+            result["request_sha256"],
+            format!("{:x}", Sha256::digest(&raw))
+        );
+        assert_eq!(result["locations"][0]["uri"], "byte-%FF");
+        assert_eq!(result["locations"][1]["uri"], "./C%3Arelative");
+        let mut invalid = request;
+        invalid["schema"] = json!(SCHEMA);
+        assert!(run(&serde_json::to_vec(&invalid).unwrap()).is_err());
     }
 }

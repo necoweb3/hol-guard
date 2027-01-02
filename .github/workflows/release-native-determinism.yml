@@ -51,6 +51,9 @@ jobs:
       RUSTFLAGS: ${{ matrix.rustflags }}
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      # Keep the sccache server up while hol-guard-runtime compiles; by default it
+      # quits after 10 minutes without a new request and the crate starts over.
+      SCCACHE_IDLE_TIMEOUT: '0'
       SUFFIX: ${{ matrix.suffix }}
       HOL_GUARD_BUILD_SHA: ${{ inputs.source_sha || github.sha }}
       HOL_GUARD_APPROVAL_ENROLLMENT_ROOT_HEX: ${{ vars.HOL_GUARD_APPROVAL_ENROLLMENT_ROOT_HEX }}

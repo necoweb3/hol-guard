@@ -5,116 +5,120 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator
 from contextlib import suppress
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
-from urllib.parse import quote
+from typing import cast
 
 from .action_report_native import NativeActionReportError, native_locations
 from .artifact_graph import ArtifactGraphUnavailableError
 from .cli_ui import build_plain_text
-from .guard_coverage_bridge import COVERAGE_UNSET, CoverageInput, resolve_coverage_presentation
+from .guard.mdm.runtime_request import runtime_answer
+from .guard_coverage_bridge import (
+    COVERAGE_UNSET,
+    CoverageInput,
+    resolve_coverage_presentation,
+)
 from .models import Finding, ScanResult
+from .native_capability_projection import _encode
+from .native_report_render import (
+    NativeReportUnavailableError,
+    decode_codepoints,
+    project,
+)
 from .release_diff import build_release_diff
 from .reporting import build_json_payload, format_markdown, format_sarif
 from .rules.native_guidance import NativeRuleGuidanceError
 from .safe_output import write_text_atomic_no_follow
 from .sarif_projection import NativeSarifProjectionError
 
-_DIRECTORY_FIELDS = frozenset({"pluginDir", "rootPath"})
-_FILE_FIELDS = frozenset({"filePath", "manifestPath", "marketplaceFile", "sourcePath"})
 _WITHHELD_LOCATION = "[outside scan]"
 _SCAN_ROOT = PurePath(".")
 
 
-def _report_location(value: str | None, root: PurePath) -> str | None:
-    if not value:
-        return None
-    path = type(root)(value)
-    if path.is_absolute():
-        try:
-            path = path.relative_to(root)
-        except ValueError:
-            return None
-    elif PureWindowsPath(value).anchor:
-        return None
-    # A checkout-relative symlink name is useful evidence. The report does not
-    # need to resolve it or disclose the target on the runner.
-    if ".." in path.parts:
-        return None
-    return path.as_posix()
+def _path_points(points: object) -> str:
+    return decode_codepoints(points, NativeActionReportError("invalid native report path"))
 
 
-def _report_paths(value: dict[str, object]) -> Iterator[str]:
-    for key, item in value.items():
-        if key == "universal":
-            continue
-        if isinstance(item, str) and (
-            key in _DIRECTORY_FIELDS or key in _FILE_FIELDS or (key == "name" and item == value.get("pluginDir"))
-        ):
-            yield item
-        elif isinstance(item, dict):
-            yield from _report_paths(item)
-        elif isinstance(item, list):
-            for entry in item:
-                if isinstance(entry, dict):
-                    yield from _report_paths(entry)
-
-
-def _diff_findings(value: dict[str, object]) -> list[object]:
-    universal = value.get("universal")
-    findings = universal.get("findings") if isinstance(universal, dict) else None
-    return findings if isinstance(findings, list) else []
-
-
-def _report_lookup(value: dict[str, object], root: PurePath, *, with_diff: bool) -> Callable[[str | None], str | None]:
-    def paths() -> Iterator[str]:
-        yield from _report_paths(value)
-        if with_diff:
-            for item in _diff_findings(value):
-                if isinstance(item, dict):
-                    yield from _report_paths(item)
-
-    locations = native_locations(paths(), root)
-    if locations is None:
-        return lambda path: _report_location(path, root)
-    return lambda path: locations[path].relative
-
-
-def _portable_fields(value: dict[str, object], lookup: Callable[[str | None], str | None]) -> dict[str, object]:
-    report: dict[str, object] = {}
-    for key, item in value.items():
-        if key == "universal":
-            # Keep source-bound evidence and its hashes exactly as produced.
-            report[key] = item
-        elif key in _DIRECTORY_FIELDS and isinstance(item, str):
-            report[key] = lookup(item) or _WITHHELD_LOCATION
-        elif key in _FILE_FIELDS and isinstance(item, str):
-            report[key] = lookup(item)
-        elif key == "name" and item == value.get("pluginDir") and isinstance(item, str):
-            location = lookup(item)
-            report[key] = Path(location).name if location and location != "." else "plugin"
-        elif isinstance(item, dict):
-            fields = _portable_fields(item, lookup)
-            if key == "evidenceLocation" and not fields.get("filePath"):
-                fields.pop("filePath", None)
-            report[key] = fields
-        elif isinstance(item, list):
-            report[key] = [_portable_fields(entry, lookup) if isinstance(entry, dict) else entry for entry in item]
+def _apply_path_edits(report: dict[str, object], edits: object, *, comparison: bool = False) -> dict[str, object]:
+    result = deepcopy(report)
+    if not isinstance(edits, list):
+        raise NativeActionReportError("invalid native report edits")
+    for edit in edits:
+        if not isinstance(edit, list) or len(edit) != 3 or not isinstance(edit[0], list):
+            raise NativeActionReportError("invalid native report edit")
+        coordinate, operation, value = edit
+        keys = [p if type(p) is int else _path_points(p) for p in coordinate]
+        if not keys or keys[-1] not in {
+            "pluginDir",
+            "rootPath",
+            "filePath",
+            "manifestPath",
+            "marketplaceFile",
+            "sourcePath",
+            "name",
+        }:
+            raise NativeActionReportError("invalid native report edit target")
+        if comparison:
+            if keys[:2] != ["universal", "findings"] or "universal" in keys[2:]:
+                raise NativeActionReportError("invalid native comparison edit")
+        elif "universal" in keys:
+            raise NativeActionReportError("cannot edit source-bound evidence")
+        parent: object = result
+        for key in keys[:-1]:
+            if isinstance(parent, dict) and isinstance(key, str):
+                parent = parent.get(key)
+            elif isinstance(parent, list) and type(key) is int and 0 <= key < len(parent):
+                parent = cast(list[object], parent)[key]
+            else:
+                raise NativeActionReportError("invalid native report edit path")
+        if not isinstance(parent, dict) or keys[-1] not in parent:
+            raise NativeActionReportError("invalid native report edit path")
+        if operation == "delete" and keys[-2:] == ["evidenceLocation", "filePath"]:
+            del parent[keys[-1]]
+        elif operation == "set":
+            parent[keys[-1]] = None if value is None else _path_points(value)
         else:
-            report[key] = item
-    return report
+            raise NativeActionReportError("invalid native report edit")
+    return result
 
 
-def _release_diff_input(report: dict[str, object], lookup: Callable[[str | None], str | None]) -> dict[str, object]:
-    universal = report.get("universal")
-    if not isinstance(universal, dict) or not isinstance(universal.get("findings"), list):
-        return report
-    # Normalize a temporary copy of embedded findings for comparison so the
-    # report keeps its original hashed evidence.
-    embedded_findings = [
-        _portable_fields(item, lookup) if isinstance(item, dict) else item for item in universal["findings"]
-    ]
-    return {**report, "universal": {**universal, "findings": embedded_findings}}
+def _portable_payload(
+    report: dict[str, object], root: PurePath, *, with_diff: bool
+) -> tuple[dict[str, object], dict[str, object]]:
+    request: dict[str, object] = {
+        "op": "action_portable",
+        "report": _encode(report),
+        "with_diff": with_diff,
+    }
+    try:
+        paths = project(request, runtime_answer)
+        if not isinstance(paths, list):
+            raise NativeActionReportError("invalid native report paths")
+        locations = native_locations((_path_points(path) for path in paths), root)
+        request["locations"] = _encode(
+            [
+                (
+                    path,
+                    item.relative,
+                    Path(item.relative).name if item.relative and item.relative != "." else None,
+                )
+                for path, item in locations.items()
+            ]
+        )
+        edits = project(request, runtime_answer)
+        if not isinstance(edits, dict) or edits.keys() != {"main", "comparison"}:
+            raise NativeActionReportError("invalid native report projection")
+        portable = _apply_path_edits(report, edits["main"])
+        return portable, _apply_path_edits(portable, edits["comparison"], comparison=True) if with_diff else portable
+    except (
+        NativeReportUnavailableError,
+        ValueError,
+        IndexError,
+        KeyError,
+        TypeError,
+    ) as error:
+        raise NativeActionReportError(str(error)) from None
 
 
 def build_action_scan_payload(
@@ -139,23 +143,21 @@ def build_action_scan_payload(
     except (NativeRuleGuidanceError, ArtifactGraphUnavailableError) as error:
         raise NativeActionReportError(str(error)) from None
     root = Path(result.plugin_dir)
-    lookup = _report_lookup(payload, root, with_diff=release_baseline is not None)
-    portable = _portable_fields(payload, lookup)
+    portable, comparison = _portable_payload(payload, root, with_diff=release_baseline is not None)
     if release_baseline is not None:
         previous_root = release_baseline.get("pluginDir")
         previous_root = previous_root if isinstance(previous_root, str) else "."
         windows_root = PureWindowsPath(previous_root)
         baseline_root = windows_root if windows_root.drive else PurePosixPath(previous_root)
-        baseline_lookup = _report_lookup(release_baseline, baseline_root, with_diff=True)
-        baseline = _portable_fields(release_baseline, baseline_lookup)
-        portable["releaseDiff"] = build_release_diff(
-            _release_diff_input(portable, lookup), _release_diff_input(baseline, baseline_lookup)
-        )
+        _, baseline = _portable_payload(release_baseline, baseline_root, with_diff=True)
+        portable["releaseDiff"] = build_release_diff(comparison, baseline)
     return portable
 
 
 def _portable_findings(
-    result: ScanResult, lookup: Callable[[str | None], str | None], prefix: PurePath = _SCAN_ROOT
+    result: ScanResult,
+    lookup: Callable[[str | None], str | None],
+    prefix: PurePath = _SCAN_ROOT,
 ) -> tuple[Finding, ...]:
     findings = []
     for finding in result.findings:
@@ -187,9 +189,6 @@ def _project_findings(
     prefix = _workspace_prefix(root, workspace)
     paths = (finding.file_path for finding in result.findings)
     locations = native_locations(paths, root, uri_prefix=prefix.parts if sarif else (), include_uri=sarif)
-    if locations is None:
-        portable = _portable_findings(result, lambda path: _report_location(path, root), prefix)
-        return portable if annotations else (), tuple(map(_sarif_finding, portable)) if sarif else ()
     raw = _portable_findings(result, lambda path: locations[path].relative, prefix) if annotations else ()
     encoded = (
         tuple(replace(finding, file_path=locations[finding.file_path].uri) for finding in result.findings)
@@ -197,17 +196,6 @@ def _project_findings(
         else ()
     )
     return raw, encoded
-
-
-def _sarif_finding(finding: Finding) -> Finding:
-    if not finding.file_path:
-        return finding
-    try:
-        # POSIX decodes non-UTF-8 filename bytes using surrogateescape.
-        uri = quote(finding.file_path, errors="surrogateescape")
-    except UnicodeEncodeError:
-        uri = None
-    return replace(finding, file_path=uri)
 
 
 def _scan_paths(result: ScanResult) -> Iterator[str | None]:
@@ -266,10 +254,7 @@ def render_action_scan_output(
             raise NativeActionReportError(str(error)) from None
     root = Path(result.plugin_dir)
     locations = native_locations(_scan_paths(result), root)
-    if locations is None:
-        portable = _portable_scan_result(result, lambda path: _report_location(path, root))
-    else:
-        portable = _portable_scan_result(result, lambda path: locations[path].relative)
+    portable = _portable_scan_result(result, lambda path: locations[path].relative)
     if output_format == "markdown":
         try:
             return format_markdown(portable, coverage_presentation=coverage_presentation)

@@ -142,6 +142,7 @@ pub(crate) fn apply_pre_tool_policy_for_hook(
         inspection || guide,
         envelope.source.cwd.as_deref(),
         Some(envelope.source.home_dir.as_str()),
+        envelope.source.execution_environment.as_ref(),
     )
 }
 
@@ -168,7 +169,7 @@ pub(crate) fn apply_pre_tool_policy(
     payload: &Value,
     result: PreToolResultV1,
 ) -> Result<PreToolResultV1, String> {
-    apply_pre_tool_policy_with_inspection(snapshot, payload, result, false, None, None)
+    apply_pre_tool_policy_with_inspection(snapshot, payload, result, false, None, None, None)
 }
 
 /// `apply_pre_tool_policy`, told whether the call is Guard's own approval
@@ -176,7 +177,8 @@ pub(crate) fn apply_pre_tool_policy(
 /// wait is part of answering a review, so the execution floors an approval
 /// would lift (`subprocess_action`, the default and harness actions) do not
 /// send it to a second review. Every other floor still applies. `cwd` and
-/// `home_dir` are the session directory and user home the hook reports.
+/// `home_dir` are the session directory and user home the hook reports, and
+/// `environment` how the app was started.
 pub(crate) fn apply_pre_tool_policy_with_inspection(
     snapshot: &AdmittedPolicySnapshot,
     payload: &Value,
@@ -184,6 +186,7 @@ pub(crate) fn apply_pre_tool_policy_with_inspection(
     guard_inspection: bool,
     cwd: Option<&str>,
     home_dir: Option<&str>,
+    environment: Option<&guard_contracts::GuardExecutionEnvironmentV1>,
 ) -> Result<PreToolResultV1, String> {
     if !matches!(snapshot.mode.as_str(), "enforce" | "observe") {
         return Err("native_policy_mode_invalid".to_owned());
@@ -326,10 +329,11 @@ pub(crate) fn apply_pre_tool_policy_with_inspection(
                     facts.publisher_relevant = false;
                 }
             }
+            let session = (cwd, home_dir, environment);
             // BP-T163: routine page work the shipped browser policy runs with no card is the
             // review the unreviewed-tool setting asks for, as on the relay. A custom tool
             // setting, the user's own unreviewed-tool setting, a block setting and every other
-            // floor still apply.
+            // floor still apply. So do Guard's own Cluster tools (`policy_enforcement_own_tools.rs`).
             if !operator_allowed_mcp_tool
                 && !composio_execution
                 && choice.is_none()
@@ -338,18 +342,9 @@ pub(crate) fn apply_pre_tool_policy_with_inspection(
                 && !facts.changed_hash
                 && browser::extension_evidence_clear(&result)
                 && browser::liftable(&result)
-                && browser::shipped_mcp_tool_setting(
-                    &snapshot.effective_policy,
-                    snapshot.compiled.harness_risk_actions.get(&harness),
-                )
-                && browser::routine_browser_call(
-                    payload,
-                    &result.action.harness,
-                    &result.action.event,
-                    cwd,
-                    home_dir,
-                )
-                && browser::lift_unless_held(&mut result, payload, cwd, home_dir)
+                && browser::no_user_setting(snapshot, &harness, &tool)
+                && (own_tools::lift(snapshot, &mut result, payload, &tool, session)
+                    || browser::lift_routine(&mut result, payload, cwd, home_dir))
             {
                 operator_allowed_mcp_tool = true;
                 if facts.publisher.is_none()
@@ -483,6 +478,8 @@ mod browser_launch;
 pub(crate) use browser_launch::{every_server_entry, relayed_launch, starts_own_browser, Relayed};
 #[path = "policy_enforcement_omp_eval.rs"]
 mod eval_output;
+#[path = "policy_enforcement_own_tools.rs"]
+mod own_tools;
 #[path = "policy_enforcement_post.rs"]
 mod post;
 #[path = "policy_enforcement_prompt.rs"]

@@ -143,6 +143,11 @@ fn clean_answers_are_rendered_natively() {
         route_response(prompt, "UserPromptSubmit"),
         Route::Respond(r#"{"continue":true,"systemMessage":"caf\u00e9"}"#.to_owned())
     );
+    let warning = r#"{"systemMessage":"Guard could not review this action."}"#;
+    assert_eq!(
+        route_response(warning, PRE_TOOL_USE),
+        Route::Respond(warning.to_owned())
+    );
     // A non-PreToolUse deny needs no Python post-processing.
     let post =
         r#"{"decision":"block","reason":"r","hookSpecificOutput":{"permissionDecision":"deny"}}"#;

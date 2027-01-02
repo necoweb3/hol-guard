@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from ..native_runtime_environment import omit_opaque_home
 from ..strict_json_pairs import unique_json_object
 
 _STATUS_TIMEOUT_SECONDS = 10.0
@@ -57,6 +58,7 @@ def runtime_answer(
     bounded_input: bool = False,
     allow_bundled_helper: bool = False,
     launcher_escaped_input_upper_bound: int | None = None,
+    required_runtime_sha256: str | None = None,
     reject_duplicate_reply_keys: bool = False,
 ) -> dict[str, object] | None:
     """The runtime's JSON object answer to one request.
@@ -80,6 +82,7 @@ def runtime_answer(
     the selected executable and the same isolated environment used to launch.
     Local control commands may opt into a manifest-verified bundled helper
     when the selected resident's executable lacks the required features.
+    A required runtime digest binds dispatch to an already verified executable.
     """
 
     from ..native_process_stop_scope import native_process_stop_requested
@@ -110,6 +113,7 @@ def runtime_answer(
         or status.identity is None
         or status.capabilities is None
         or any(name not in status.capabilities.features for name in features)
+        or (required_runtime_sha256 is not None and status.identity.sha256 != required_runtime_sha256)
     ):
         return None
     isolated_environment_snapshot: dict[str, str] | None = None
@@ -119,6 +123,16 @@ def runtime_answer(
             status.identity.path, command, isolated_environment_snapshot, launcher_escaped_input_upper_bound
         ):
             return None
+    # The report paths consume only their captured request data. An opaque
+    # Unix HOME cannot be encoded in the launcher's JSON environment map.
+    # Keep this allowlist exact: mutation and authority inputs are unchanged.
+    if (feature, command) in {
+        ("native-aibom-stored-export-v2", "aibom-stored-export"),
+        ("native-aibom-stored-export-large-v2", "aibom-stored-export-large"),
+        ("native-aibom-scanner-attribution-v1", "aibom-scanner-attribution"),
+        ("native-aibom-report-display-v1", "aibom-report-display"),
+    } and launcher_escaped_input_upper_bound is None:
+        isolated_environment_snapshot = omit_opaque_home(_isolated_environment_with(environment_keys))
     if isinstance(request, RequestWithFeatures):
         built = request.build(status.capabilities.features)
     elif callable(request):

@@ -120,29 +120,30 @@ fn inspection_review() -> PreToolResultV1 {
     result
 }
 
+fn inspected(
+    admitted: &AdmittedPolicySnapshot,
+    result: PreToolResultV1,
+    inspection: bool,
+) -> PreToolResultV1 {
+    crate::policy_enforcement::apply_pre_tool_policy_with_inspection(
+        admitted,
+        &json!({}),
+        result,
+        inspection,
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+}
+
 #[test]
 fn own_approval_wait_passes_the_subprocess_floor() {
     let admitted = AdmittedPolicySnapshot::new(subprocess_review()).unwrap();
-    let held = crate::policy_enforcement::apply_pre_tool_policy_with_inspection(
-        &admitted,
-        &json!({}),
-        inspection_review(),
-        false,
-        None,
-        None,
-    )
-    .unwrap();
+    let held = inspected(&admitted, inspection_review(), false);
     assert_eq!(held.decision, "deny");
 
-    let passed = crate::policy_enforcement::apply_pre_tool_policy_with_inspection(
-        &admitted,
-        &json!({}),
-        inspection_review(),
-        true,
-        None,
-        None,
-    )
-    .unwrap();
+    let passed = inspected(&admitted, inspection_review(), true);
     assert_eq!(passed.decision, "allow");
     assert_eq!(passed.reason_code, "native_exact_safe_command");
 }
@@ -152,29 +153,13 @@ fn own_approval_wait_keeps_other_reviews_and_sensitive_targets() {
     let admitted = AdmittedPolicySnapshot::new(subprocess_review()).unwrap();
     let mut other = generic_result("review");
     other.reason_code = "native_destructive_command".into();
-    let held = crate::policy_enforcement::apply_pre_tool_policy_with_inspection(
-        &admitted,
-        &json!({}),
-        other,
-        true,
-        None,
-        None,
-    )
-    .unwrap();
+    let held = inspected(&admitted, other, true);
     assert_eq!(held.decision, "deny");
     assert_eq!(held.reason_code, "native_destructive_command");
 
     let mut sensitive = inspection_review();
     sensitive.action.sensitive_target = true;
-    let held = crate::policy_enforcement::apply_pre_tool_policy_with_inspection(
-        &admitted,
-        &json!({}),
-        sensitive,
-        true,
-        None,
-        None,
-    )
-    .unwrap();
+    let held = inspected(&admitted, sensitive, true);
     assert_eq!(held.decision, "deny");
 }
 

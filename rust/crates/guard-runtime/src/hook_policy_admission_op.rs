@@ -121,6 +121,11 @@ fn failure(state: &Map<String, Value>) -> (Option<&str>, u64) {
     (last_error, streak)
 }
 
+/// The name of the publisher's last error, where it is safe to repeat.
+pub(crate) fn error_name(state: &Map<String, Value>) -> Option<&str> {
+    failure(state).0
+}
+
 fn resident_is_down(last_error: Option<&str>, streak: u64) -> bool {
     streak >= RESIDENT_FAIL_FAST_STREAK
         && last_error.is_some_and(|code| {

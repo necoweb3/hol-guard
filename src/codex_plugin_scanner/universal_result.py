@@ -2,85 +2,68 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Any, NamedTuple, get_args
+from typing import Any, NamedTuple, cast
 
 from .artifact_graph import project_artifact_graph
-from .capabilities import observed_capability_drift, public_observation
-from .capability_snapshot import json_hash as _json_hash
 from .checks.operational_security import DEPENDENCY_LOCKFILE_CHECK
 from .dependency_declarations import dependency_source_counts
-from .evidence_lifetime import evidence_expiry, evidence_freshness, parse_timestamp, resolve_evidence_max_age_hours
+from .guard.mdm.runtime_request import runtime_answer
 from .models import ScanResult
+from .native_capability_projection import project_ordered_report, project_report
+from .native_report_render import NativeReportUnavailableError
 from .scanner_analyzer_availability import analyzer_availability
 from .score_registry import RELEASE_SCORE_VERSION, ReleaseFacts, ScoreCoverage, evaluate_security_score
-from .task_coverage import task_absence_measured
-from .verification_case import AuthorizationMetadata
-from .verification_evidence import failed_stdio_case, redacted_verification_traces, successful_stdio_trace
 from .version import __version__
 
 UNIVERSAL_RESULT_SCHEMA_VERSION = "universal-scan-result.v1"
 
 
 def _coverage(result: ScanResult, profile: str) -> ScoreCoverage:
-    checks = [check for category in result.categories for check in category.checks if check.applicable]
-    completed_checks = sum(check.completed for check in checks)
-    total_points = sum(check.max_points for check in checks)
-    covered_points = sum(min(check.max_points, max(0, check.points)) for check in checks if check.completed)
     incomplete_count, analyzer_gaps, analyzer_basis = analyzer_availability(result)
-    comparison_basis = {
-        "version": "coverage-basis.v1",
-        "profile": profile,
-        "checks": sorted(
-            (category.name, check.name, check.max_points, check.completed)
-            for category in result.categories
-            for check in category.checks
-            if check.applicable
-        ),
-        "integrations": sorted(analyzer_basis),
-        "analyzerGaps": sorted(str(gap["id"]) for gap in analyzer_gaps),
-    }
-    return {
-        "applicableCheckCount": len(checks),
-        "completedCheckCount": completed_checks,
-        "integrationCount": len(result.integrations),
-        "incompleteIntegrationCount": incomplete_count,
-        "pointsCovered": covered_points,
-        "pointsAvailable": total_points,
-        "coveragePercent": round(100 * covered_points / total_points) if total_points else 0,
-        "checkCoveragePercent": round(100 * completed_checks / len(checks)) if checks else 0,
-        "coverageFingerprint": _json_hash(comparison_basis),
-        "analyzerGapCount": len(analyzer_gaps),
-        "analyzerGaps": analyzer_gaps,
-    }
-
-
-def _capability_snapshot(
-    traces: list[Mapping[str, object]],
-    declared: list[str],
-    *,
-    stdio_discovery_verified: bool = False,
-) -> dict[str, object] | None:
-    """Normalize declared and observed capability labels before hashing them."""
-    observed: set[str] = set()
-    for trace in traces:
-        transport = trace.get("transport")
-        if trace.get("timed_out") is True or (transport == "stdio" and not successful_stdio_trace(trace)):
-            continue
-        observed.add(f"transport:{transport}")
-        capabilities = trace.get("capabilities")
-        if isinstance(capabilities, list):
-            observed.update(f"capability:{item}" for item in capabilities if isinstance(item, str) and item)
-    if not all(map(public_observation, observed)) or (not observed and not declared):
-        return None
-    body = {"declared": declared, "observed": sorted(observed)}
-    return {
-        **body,
-        "digest": _json_hash(body),
-        **({"stdioDiscoveryVerified": True} if stdio_discovery_verified else {}),
-    }
+    value = project_ordered_report(
+        {
+            "op": "coverage_ordered",
+            "profile": profile,
+            "categories": [
+                {
+                    "name": category.name,
+                    "checks": [
+                        {
+                            "name": check.name,
+                            "applicable": check.applicable,
+                            "completed": check.completed,
+                            "points": check.points,
+                            "max_points": check.max_points,
+                        }
+                        for check in category.checks
+                    ],
+                }
+                for category in result.categories
+            ],
+            "integration_count": len(result.integrations),
+            "incomplete_count": incomplete_count,
+            "analyzer_gaps": analyzer_gaps,
+            "analyzer_basis": analyzer_basis,
+        },
+        runtime_answer,
+    )
+    if not isinstance(value, dict) or value.keys() != {
+        "applicableCheckCount",
+        "completedCheckCount",
+        "integrationCount",
+        "incompleteIntegrationCount",
+        "pointsCovered",
+        "pointsAvailable",
+        "coveragePercent",
+        "checkCoveragePercent",
+        "coverageFingerprint",
+        "analyzerGapCount",
+        "analyzerGaps",
+    }:
+        raise NativeReportUnavailableError("invalid native coverage projection")
+    return cast("ScoreCoverage", cast(object, value))
 
 
 class ScanDecisionMetadata(NamedTuple):
@@ -114,43 +97,57 @@ def build_scan_decision_metadata(
     """Compute coverage and decision metadata without projecting an artifact graph."""
     decision_result = security_result or result
     coverage = _coverage(decision_result, profile)
-    traces = redacted_verification_traces(verification)
-    # Count attempts before filtering. A rejected receipt must not disappear
-    # from the set of targets required for successful discovery.
-    raw_traces = verification.get("traces") if verification is not None else None
-    attempted = (
-        sum(isinstance(trace, Mapping) and trace.get("transport") == "stdio" for trace in raw_traces)
-        if isinstance(raw_traces, list)
-        else 0
-    )
-    stdio = [trace for trace in traces if trace.get("transport") == "stdio"]
-    failed_case = failed_stdio_case(verification)
-    discovery_complete = (
-        not failed_case
-        and attempted > 0
-        and len(stdio) == attempted
-        and all(successful_stdio_trace(trace) for trace in stdio)
-    )
-    runtime_verified = (
-        discovery_complete and verify_pass and verification is not None and verification.get("verify_pass") is True
-    )
-    behavior_incomplete = failed_case or (attempted > 0 and not runtime_verified)
     now = now or datetime.now(timezone.utc)
-    collected_at = parse_timestamp(result.timestamp)
-    if collected_at is not None and collected_at > now:
-        collected_at = None
-    age_limits = resolve_evidence_max_age_hours(evidence_max_age_hours)
-    static_expires_at = evidence_expiry(collected_at, age_limits["static"])
-    static_freshness = evidence_freshness(static_expires_at, now=now)
-    remote_evidence = any(trace.get("transport") == "streamable-http" for trace in traces)
-    behavior_expires_at = evidence_expiry(collected_at, age_limits["behavior"]) if stdio else None
-    remote_expires_at = evidence_expiry(collected_at, age_limits["remote"]) if remote_evidence else None
-    receipt_states = [static_freshness]
-    if stdio:
-        receipt_states.append(evidence_freshness(behavior_expires_at, now=now))
-    if remote_evidence:
-        receipt_states.append(evidence_freshness(remote_expires_at, now=now))
-    freshness = "stale" if "stale" in receipt_states else "unknown" if "unknown" in receipt_states else "fresh"
+    if now.tzinfo is None:
+        raise TypeError("evidence comparison requires a timezone-aware now")
+    evidence = project_report(
+        {
+            "op": "decision_evidence",
+            "verification": verification,
+            "verify_pass": verify_pass,
+            "timestamp": result.timestamp,
+            "now": now.isoformat(),
+            "overrides": evidence_max_age_hours,
+        },
+        runtime_answer,
+    )
+    if not isinstance(evidence, dict) or evidence.keys() != {"receipts", "lifetime"}:
+        raise NativeReportUnavailableError("invalid native decision evidence")
+    receipts, lifetime = evidence["receipts"], evidence["lifetime"]
+    if (
+        not isinstance(receipts, dict)
+        or receipts.keys()
+        != {"traces", "runtime_verified", "behavior_incomplete", "discovery_complete", "has_stdio", "has_remote"}
+        or not isinstance(receipts["traces"], list)
+        or any(not isinstance(trace, dict) for trace in receipts["traces"])
+        or any(
+            type(receipts[key]) is not bool
+            for key in ("runtime_verified", "behavior_incomplete", "discovery_complete", "has_stdio", "has_remote")
+        )
+        or not isinstance(lifetime, dict)
+    ):
+        raise NativeReportUnavailableError("invalid native decision receipts")
+    if isinstance(lifetime.get("error"), str):
+        raise ValueError(lifetime["error"])
+    if isinstance(lifetime.get("overflow"), str):
+        raise OverflowError(lifetime["overflow"])
+    if (
+        lifetime.keys() != {"static_expiry", "behavior_expiry", "remote_expiry", "freshness"}
+        or lifetime["freshness"] not in ("stale", "unknown", "fresh")
+        or any(
+            lifetime[key] is not None and not isinstance(lifetime[key], str)
+            for key in ("static_expiry", "behavior_expiry", "remote_expiry")
+        )
+    ):
+        raise NativeReportUnavailableError("invalid native evidence lifetime")
+    traces = receipts["traces"]
+    runtime_verified = receipts["runtime_verified"]
+    behavior_incomplete = receipts["behavior_incomplete"]
+    discovery_complete = receipts["discovery_complete"]
+    static_expires_at = lifetime["static_expiry"]
+    behavior_expires_at = lifetime["behavior_expiry"]
+    remote_expires_at = lifetime["remote_expiry"]
+    freshness = lifetime["freshness"]
     score_decision = evaluate_security_score(
         result,
         security_result=security_result,
@@ -199,46 +196,22 @@ def _dimension_evidence(
     result: ScanResult,
     discovery_complete: bool,
 ) -> dict[str, dict[str, object]]:
-    """Index the receipts supporting each v4 input without changing the score calculation."""
-    static = entries[0]
-    behavior = next((entry for entry in entries if entry["type"] == "behavior"), None)
-    dimensions = decision["scoreDimensions"]
-
-    def support(entry: Mapping[str, Any] | None, complete: bool = False) -> dict[str, object]:
-        if entry is None:
-            return {
-                "coverage": "missing",
-                "confidence": "unknown",
-                "evidenceHash": None,
-                "collectedAt": None,
-                "expiresAt": None,
-            }
-        confident = complete and decision["freshness"] == "fresh"
-        return {
-            "coverage": "complete" if complete else "partial",
-            "confidence": decision["confidence"] if confident else "low",
-            "evidenceHash": entry["evidenceHash"],
-            "collectedAt": entry["collectedAt"],
-            "expiresAt": entry["expiresAt"],
-        }
-
-    checked = static if coverage["completedCheckCount"] else None
-    complete = (
-        coverage["completedCheckCount"] == coverage["applicableCheckCount"]
-        and not coverage["analyzerGapCount"]
-        and not coverage["incompleteIntegrationCount"]
+    """Project receipt support through the verified native report helper."""
+    projected = project_ordered_report(
+        {
+            "op": "dimensions_ordered",
+            "entries": entries,
+            "coverage": coverage,
+            "decision": decision,
+            "checked_dependencies": _checked_dependencies(result),
+            "discovery_complete": discovery_complete,
+            "release_score_version": RELEASE_SCORE_VERSION,
+        },
+        runtime_answer,
     )
-    return {
-        "securityBehavior": support(checked, complete),
-        "packageProtocolConformance": support(checked if coverage["pointsAvailable"] else None, complete),
-        # v4 has assertions and dependency controls but no independent release proof.
-        "sourceDependencyProvenance": support(
-            static if dimensions["sourceDependencyProvenance"]["score"] or _checked_dependencies(result) else None
-        ),
-        "runtimeBehavior": support(behavior, discovery_complete),
-        "maintenanceReliability": support(static if decision["scoreVersion"] == RELEASE_SCORE_VERSION else None),
-        "transparency": support(static, dimensions["transparency"]["score"] == 100),
-    }
+    if not isinstance(projected, dict):
+        raise NativeReportUnavailableError("native_scanner_report_render_unavailable")
+    return projected
 
 
 def build_universal_result(
@@ -286,181 +259,37 @@ def build_universal_result(
         evidence_max_age_hours=evidence_max_age_hours,
     )
     artifact_graph, public_declared = project_artifact_graph(result, include_snapshot=not behavior_incomplete)
-    capability_snapshot = (
-        None
-        if behavior_incomplete
-        else _capability_snapshot(
-            traces,
-            public_declared,
-            stdio_discovery_verified=runtime_verified,
-        )
-    )
-    # Hash the detected set independently of display order. An empty scan
-    # cannot establish which surfaces were present.
-    surface_binding = (
-        {"surfaceDigest": _json_hash(["scanner-surfaces.v1", sorted(set(result.ecosystems))])}
-        if result.ecosystems
-        else {}
-    )
-    identity = {
-        "artifactKind": "repository" if result.scope == "repository" else "plugin",
-        "sourceRevision": source_revision,
-        "releaseVersion": release_version,
-        "packageDigest": package_digest,
-        "surfaces": list(result.ecosystems),
-        **surface_binding,
-    }
-    edges = artifact_graph["edges"]
-    declared = sum(edge["type"] == "declaresDependency" for edge in edges) if isinstance(edges, list) else 0
-    source_counts = dependency_source_counts(result)
-    evidence_core = {
-        "type": "static",
-        **(
-            {"dependencySources": source_counts}
-            if not artifact_graph["truncated"] and source_counts and declared == sum(source_counts.values())
-            else {}
-        ),
-        **surface_binding,
-        "producer": "plugin-scanner",
-        "scannerVersion": __version__,
-        "rulesetVersion": score_decision["scoreVersion"],
-        "sourceRevision": source_revision,
-        "packageDigest": package_digest,
-        "collectedAt": result.timestamp,
-        "expiresAt": static_expires_at,
-        "redactionState": "redacted",
-        "coverage": coverage,
-    }
-    evidence_hash = _json_hash(
+    projected = project_ordered_report(
         {
-            "identity": identity,
-            "evidence": evidence_core,
-            "findings": [finding.rule_id for finding in decision_result.findings],
-        }
-    )
-    evidence = {**evidence_core, "evidenceHash": evidence_hash}
-    evidence_entries: list[dict[str, Any]] = [evidence]
-    if traces:
-        behavior_receipts: list[dict[str, object]] = []
-        remote_receipts: list[dict[str, object]] = []
-        for trace in traces:
-            capabilities = trace.get("capabilities")
-            if trace.get("transport") == "stdio" and not successful_stdio_trace(trace):
-                capabilities = []
-            receipt = {
-                "name": None,
-                "transport": trace.get("transport"),
-                "protocolVersion": trace.get("protocolVersion"),
-                "capabilities": capabilities if isinstance(capabilities, list) else [],
-                "evidenceHash": trace.get("evidenceHash"),
-                "redacted": trace.get("redacted") is True,
-                "timedOut": trace.get("timed_out") is True,
-            }
-            if trace.get("evidenceType", "behavior") == "remote":
-                status = trace.get("returncode")
-                if type(status) is int:
-                    receipt["statusCode"] = status
-                rate_limit = trace.get("rateLimit")
-                stage = rate_limit.get("stage") if isinstance(rate_limit, Mapping) else None
-                if (
-                    isinstance(rate_limit, Mapping)
-                    and type(status) is int
-                    and (
-                        (status == 429 and stage == "endpoint")
-                        or (status in (401, 403) and stage in ("resource-metadata", "issuer-metadata"))
-                    )
-                ):
-                    delay = rate_limit.get("retryAfterSeconds")
-                    receipt["rateLimit"] = {
-                        "stage": stage,
-                        **({"retryAfterSeconds": delay} if type(delay) is int and 0 <= delay < 2**53 else {}),
-                    }
-                metadata = trace.get("authorizationMetadata")
-                if (
-                    status in (401, 403)
-                    and trace.get("timed_out") is False
-                    and rate_limit is None
-                    and isinstance(metadata, str)
-                    and metadata in get_args(AuthorizationMetadata)
-                ):
-                    receipt["authorizationMetadata"] = metadata
-                remote_receipts.append(receipt)
-            else:
-                trace_complete = trace.get("discoveryComplete")
-                code = trace.get("returncode")
-                if type(code) is int and -127 <= code <= 255:
-                    receipt["exitCode"] = code
-                for key, limit in (("capturedStdoutBytes", 256 * 1024), ("capturedStderrBytes", 8 * 1024 * 1024)):
-                    size = trace.get(key)
-                    if type(size) is int and 0 <= size <= limit:
-                        receipt[key] = size
-                if type(trace_complete) is bool:
-                    receipt["discoveryComplete"] = successful_stdio_trace(trace)
-                inventory = trace.get("toolInventorySha256")
-                if (
-                    successful_stdio_trace(trace)
-                    and isinstance(inventory, str)
-                    and re.fullmatch("[a-f0-9]{64}", inventory)
-                ):
-                    receipt["toolInventorySha256"] = inventory
-                behavior_receipts.append(receipt)
-        if behavior_receipts:
-            behavior_core = {
-                "type": "behavior",
-                **surface_binding,
-                "producer": "plugin-scanner",
-                "scannerVersion": __version__,
-                "rulesetVersion": score_decision["scoreVersion"],
-                "sourceRevision": source_revision,
-                "packageDigest": package_digest,
-                "collectedAt": result.timestamp,
-                "expiresAt": behavior_expires_at,
-                "redactionState": "redacted",
-                "coverage": coverage,
-                "verificationPass": runtime_verified,
-                "receipts": behavior_receipts,
-            }
-            behavior_hash = _json_hash(behavior_core)
-            evidence_entries.append({**behavior_core, "evidenceHash": behavior_hash})
-        if remote_receipts:
-            remote_core = {
-                "type": "remote",
-                **surface_binding,
-                "producer": "plugin-scanner",
-                "scannerVersion": __version__,
-                "rulesetVersion": score_decision["scoreVersion"],
-                "sourceRevision": source_revision,
-                "packageDigest": package_digest,
-                "collectedAt": result.timestamp,
-                "expiresAt": remote_expires_at,
-                "redactionState": "redacted",
-                "coverage": coverage,
-                "receipts": remote_receipts,
-            }
-            remote_hash = _json_hash(remote_core)
-            evidence_entries.append({**remote_core, "evidenceHash": remote_hash})
-
-    payload: dict[str, Any] = {
-        "schemaVersion": UNIVERSAL_RESULT_SCHEMA_VERSION,
-        "artifact": identity,
-        "evidence": evidence_entries,
-        "dimensionEvidence": _dimension_evidence(
-            evidence_entries, coverage, score_decision, result, discovery_complete
-        ),
-        "decision": {
-            "eligibility": "eligible" if result.packages or result.scope == "repository" else "unassessed",
-            **score_decision,
+            "op": "universal_ordered",
+            "scope": result.scope,
+            "ecosystems": list(result.ecosystems),
+            "has_packages": bool(result.packages),
+            "timestamp": result.timestamp,
+            "source_revision": source_revision,
+            "release_version": release_version,
+            "package_digest": package_digest,
             "profile": profile,
+            "tool_version": __version__,
+            "graph": artifact_graph,
+            "public_declared": public_declared,
+            "dependency_sources": dependency_source_counts(result),
+            "decision_findings": [finding.rule_id for finding in decision_result.findings],
+            "coverage": coverage,
+            "decision": score_decision,
+            "traces": traces,
+            "runtime_verified": runtime_verified,
+            "behavior_incomplete": behavior_incomplete,
+            "discovery_complete": discovery_complete,
+            "static_expiry": static_expires_at,
+            "behavior_expiry": behavior_expires_at,
+            "remote_expiry": remote_expires_at,
+            "checked_dependencies": _checked_dependencies(result),
+            "release_score_version": RELEASE_SCORE_VERSION,
+            "previous": previous_capability_snapshot,
         },
-        "drift": observed_capability_drift(
-            capability_snapshot,
-            previous_capability_snapshot,
-            current_task_absence=lambda: task_absence_measured(capability_snapshot, evidence_entries, identity),
-        ),
-        "coverage": coverage,
-        "artifactGraph": artifact_graph,
-    }
-    if capability_snapshot is not None:
-        payload["capabilitySnapshot"] = capability_snapshot
-    payload["resultHash"] = _json_hash(payload)
-    return payload
+        runtime_answer,
+    )
+    if not isinstance(projected, dict) or projected.get("schemaVersion") != UNIVERSAL_RESULT_SCHEMA_VERSION:
+        raise NativeReportUnavailableError("native_scanner_report_render_unavailable")
+    return projected

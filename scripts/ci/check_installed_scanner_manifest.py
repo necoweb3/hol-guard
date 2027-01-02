@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import sys
 import tempfile
 from dataclasses import replace
@@ -11,14 +12,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from codex_plugin_scanner import guard_coverage_bridge as coverage
-from codex_plugin_scanner import trust_mcp_scoring as mcp_trust
-from codex_plugin_scanner import trust_plugin_scoring as plugin_trust
-from codex_plugin_scanner import trust_skill_rubric as skill_trust
 from codex_plugin_scanner.checks import manifest, manifest_native
 from codex_plugin_scanner.guard.mdm.runtime_request import runtime_offers
 from codex_plugin_scanner.models import ScanOptions, ScanResult
 from codex_plugin_scanner.scanner import scan_plugin
+
+from codex_plugin_scanner import guard_coverage_bridge as coverage
+from codex_plugin_scanner import trust_mcp_scoring as mcp_trust
+from codex_plugin_scanner import trust_plugin_scoring as plugin_trust
+from codex_plugin_scanner import trust_skill_rubric as skill_trust
 
 
 def _stable(result: ScanResult) -> ScanResult:
@@ -30,8 +32,10 @@ def _check_coverage_report() -> None:
     """Require real standalone v2 output on the packaged current runtime."""
     assert runtime_offers("native-scanner-guard-coverage-report-v2")
 
+    historical = runpy.run_path(str(Path(__file__).resolve().parents[2] / "tests/guard_coverage_historical_oracle.py"))
+
     def compare(result: SimpleNamespace) -> None:
-        with patch.object(coverage, "_project_coverage", coverage._legacy_projection):
+        with patch.object(coverage, "_project_coverage", historical["_legacy_projection"]):
             bridge = coverage._build_guard_coverage_bridge_compat(result)
         expected = (
             None

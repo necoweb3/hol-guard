@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import os
 import runpy
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
@@ -42,9 +44,11 @@ def _check_package(wheel: Path) -> Path:
     assert module.is_relative_to(prefix) and console.is_file() and console.resolve().is_relative_to(prefix)
     package = module.parents[2]
     with ZipFile(wheel) as archive:
-        for name in ("daemon_status.py", "daemon_status_legacy.py", "commands_support_service.py"):
+        for name in ("daemon_status.py", "commands_support_service.py"):
             path = f"guard/cli/{name}"
             assert (package / path).read_bytes() == archive.read(f"codex_plugin_scanner/{path}")
+        assert "codex_plugin_scanner/guard/cli/daemon_status_legacy.py" not in archive.namelist()
+        assert not (package / "guard/cli/daemon_status_legacy.py").exists()
         manifest_bytes = archive.read(_MANIFEST)
     bundled = package / "_native"
     assert (bundled / "runtime-manifest.json").read_bytes() == manifest_bytes
@@ -60,9 +64,30 @@ def _check_package(wheel: Path) -> Path:
     return console
 
 
-def _observed_console(console: Path, args: list[str], home: Path) -> str:
+def _observed_console(console: Path, args: list[str], home: Path, *, older_selected: bool = False) -> str:
     """Observe the installed dispatch while still executing the real helper."""
-    from codex_plugin_scanner.guard.cli import daemon_status, daemon_status_legacy
+    from codex_plugin_scanner.guard import native_runtime
+    from codex_plugin_scanner.guard.cli import daemon_status
+
+    selected = native_runtime.native_runtime_status()
+    identity, caps = selected.identity, selected.capabilities
+    assert identity is not None and caps is not None
+    previous = dataclasses.replace(
+        selected,
+        identity=dataclasses.replace(identity, path=home / "synthetic-prior-runtime"),
+        capabilities=dataclasses.replace(caps, features=tuple(f for f in caps.features if f != _FEATURE)),
+    )
+    helper = native_runtime.native_bundled_helper_status
+    helper_calls: list[Path] = []
+
+    def checked_helper(*, deadline_monotonic: float) -> native_runtime.NativeRuntimeStatus:
+        answer = helper(deadline_monotonic=deadline_monotonic)
+        assert answer.manifest is not None and answer.identity is not None and answer.identity == identity
+        helper_calls.append(answer.identity.path)
+        return answer
+
+    if older_selected:
+        _ = helper(deadline_monotonic=time.monotonic() + 10)
 
     real = daemon_status._daemon_manage  # pyright: ignore[reportPrivateUsage]
     calls: list[str] = []
@@ -80,14 +105,14 @@ def _observed_console(console: Path, args: list[str], home: Path) -> str:
         assert result is not None and result.get("running") is False and "error" not in result
         return result
 
-    def reject_legacy(*_args: object) -> None:
-        raise AssertionError("matching installed daemon status selected legacy")
-
     output = io.StringIO()
     with (
         patch.object(sys, "argv", [str(console), *args]),
         patch.object(daemon_status, "_daemon_manage", call),
-        patch.object(daemon_status_legacy, "legacy_daemon_status", reject_legacy),
+        patch.object(native_runtime, "native_runtime_status", return_value=previous)
+        if older_selected
+        else nullcontext(),
+        patch.object(native_runtime, "native_bundled_helper_status", checked_helper),
         redirect_stdout(output),
     ):
         try:
@@ -98,6 +123,7 @@ def _observed_console(console: Path, args: list[str], home: Path) -> str:
         else:
             raise RuntimeError("installed console did not exit")
     assert calls == ["status_report"]
+    assert helper_calls == ([identity.path] if older_selected else [])
     return output.getvalue()
 
 
@@ -119,6 +145,7 @@ def _check_case(console: Path, home: Path, expected: dict[str, object], root: Pa
         argv = [*args, "--json"] if use_json else args
         actual = subprocess.check_output([sys.executable, "-I", str(console), *argv], cwd=root, text=True, timeout=15)
         assert actual == _observed_console(console, argv, home)
+        assert actual == _observed_console(console, argv, home, older_selected=True)
         if use_json:
             payload = cast(object, json.loads(actual))
             assert isinstance(payload, dict), "installed daemon status JSON is not an object"

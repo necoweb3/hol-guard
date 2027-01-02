@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
 from codex_plugin_scanner.guard import native_aibom_attribution as bridge
 
 
@@ -125,21 +127,26 @@ def test_stored_skill_paths_are_batched_and_snapshot_items_are_excluded(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from codex_plugin_scanner import guard
-    from codex_plugin_scanner.guard import aibom_reporting
+    from codex_plugin_scanner.guard import aibom_cli
+    from codex_plugin_scanner.guard import native_aibom_stored_export as export
+    from codex_plugin_scanner.guard.mdm.runtime_request import runtime_offers
 
+    if not runtime_offers("native-aibom-stored-export-v2", allow_bundled_helper=True):
+        if os.environ.get("HOL_GUARD_NATIVE_REGRESSION") == "1":
+            pytest.fail("matching native stored export runtime required")
+        pytest.skip("matching native stored export runtime is not installed")
     path = tmp_path / "SKILL.md"
     path.write_text("synthetic", encoding="utf-8")
-    snapshot = {"artifact_type": "skill_file", "config_path": str(path), "artifact_id": "one", "harness": "codex"}
+    snapshot = {
+        "artifact_type": "skill_file",
+        "config_path": str(path),
+        "artifact_id": "one",
+        "harness": "codex",
+        "present": True,
+    }
     store_only = {**snapshot, "artifact_id": "two"}
     missing = {**snapshot, "artifact_id": "three", "config_path": str(tmp_path / "missing")}
-    non_skill = {**snapshot, "artifact_type": "agent"}
-    monkeypatch.setattr(
-        guard,
-        "aibom_cli",
-        SimpleNamespace(_store_row_config_path=aibom_reporting._store_row_config_path),
-        raising=False,
-    )
+    non_skill = {**snapshot, "artifact_id": "four", "artifact_type": "agent"}
     calls = []
     expected = bridge.Attribution(path.parent, (), ())
 
@@ -148,11 +155,28 @@ def test_stored_skill_paths_are_batched_and_snapshot_items_are_excluded(
         assert [a.artifact_id for a in artifacts] == ["two"]
         return [expected]
 
-    monkeypatch.setattr(aibom_reporting, "project_attributions", project)
-    rows = aibom_reporting._stored_skill_attributions(
-        [snapshot, store_only, missing, non_skill], {("codex", "one"): {"trustLayers": ["fixture"]}}, tmp_path
+    def materialize(artifact, **kwargs):
+        assert artifact.artifact_id == "two" and kwargs["attribution"] == expected
+        return {"versionInfo": {"label": "native fixture"}}
+
+    class Store:
+        def list_inventory(self):
+            return [snapshot, store_only, missing, non_skill]
+
+    context = SimpleNamespace(home_dir=tmp_path, workspace_dir=tmp_path)
+    snapshots = (
+        SimpleNamespace(
+            agent_type="codex", items=[SimpleNamespace(item_id="one", metadata={"trustLayers": ["fixture"]})]
+        ),
     )
-    assert rows == [(path, True, None), (path, True, expected), (tmp_path / "missing", False, None), (None, None, None)]
+    monkeypatch.setattr(export, "project_attributions", project)
+    monkeypatch.setattr(aibom_cli, "apply_local_trust_metadata", materialize)
+    rows = export.project_stored_export(Store(), snapshots, context, generated_at="2030")
+    assert [row["artifact_id"] for row in rows] == ["one", "two", "three", "four"]
+    assert [row["present"] for row in rows] == [True, True, False, True]
+    assert rows[0]["trustLayers"] == ["fixture"]
+    assert rows[1]["versionInfo"] == {"label": "native fixture"}
+    assert "versionInfo" not in rows[2] and "versionInfo" not in rows[3]
     assert len(calls) == 1
 
 
@@ -161,7 +185,6 @@ def test_native_stored_export_reuses_cached_attribution_without_opening_other_ro
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from codex_plugin_scanner import guard
-    from codex_plugin_scanner.guard import aibom_reporting
     from codex_plugin_scanner.guard import native_aibom_stored_export as export
 
     path = tmp_path / "SKILL.md"
@@ -198,7 +221,6 @@ def test_native_stored_export_reuses_cached_attribution_without_opening_other_ro
         guard,
         "aibom_cli",
         SimpleNamespace(
-            _store_row_config_path=aibom_reporting._store_row_config_path,
             apply_local_trust_metadata=materialize,
         ),
         raising=False,
@@ -262,7 +284,6 @@ def test_stored_export_does_not_cache_a_partial_selected_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from codex_plugin_scanner import guard
-    from codex_plugin_scanner.guard import aibom_reporting
     from codex_plugin_scanner.guard import native_aibom_stored_export as export
 
     path = tmp_path / "SKILL.md"
@@ -296,7 +317,6 @@ def test_stored_export_does_not_cache_a_partial_selected_failure(
         guard,
         "aibom_cli",
         SimpleNamespace(
-            _store_row_config_path=aibom_reporting._store_row_config_path,
             apply_local_trust_metadata=must_not_materialize,
         ),
         raising=False,

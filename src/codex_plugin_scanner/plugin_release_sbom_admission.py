@@ -74,10 +74,8 @@ def _read_winners(
     return oversize, list(winners.items())
 
 
-def select_component_ordinals(
-    exact_purls: Sequence[str], facts: Sequence[tuple[bool, bool]], cap: int
-) -> list[int] | None:
-    """Native selection, [] for native over-cap, None only before feature selection."""
+def select_component_ordinals(exact_purls: Sequence[str], facts: Sequence[tuple[bool, bool]], cap: int) -> list[int]:
+    """Native selection, [] only when the native component cap is exceeded."""
     deadline = time.monotonic() + 15.0
     selected = False
     rows: list[_Row] = []
@@ -104,10 +102,17 @@ def select_component_ordinals(
 
     try:
         for _ in range(_MAX_FRAMES):
-            answer = runtime_answer(_FEATURE, _COMMAND, prepare, output_limit=_MAX_REPLY, deadline=deadline)
+            answer = runtime_answer(
+                _FEATURE,
+                _COMMAND,
+                prepare,
+                output_limit=_MAX_REPLY,
+                deadline=deadline,
+                bounded_input=True,
+                allow_bundled_helper=True,
+                reject_duplicate_reply_keys=True,
+            )
             if answer is None:
-                if not selected:
-                    return None
                 raise NativeReleaseSbomAdmissionError(_ERROR)
             oversize, prior = _read_winners(answer, prior, rows[start : start + _FRAME_ROWS], start, cap)
             if oversize:

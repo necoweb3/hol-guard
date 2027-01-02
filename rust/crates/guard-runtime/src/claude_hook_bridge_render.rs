@@ -307,7 +307,25 @@ fn is_unmanaged_passthrough(entries: &[(String, PyVal)]) -> bool {
 /// for this event. `Err` carries the failure CPython's `json.loads` would
 /// raise instead of `JSONDecodeError`.
 pub(crate) fn hook_decision(output: &str, data: &str) -> Result<Option<String>, JsonFailure> {
+    if is_watch_warning(output, data) {
+        return Ok(Some(py_strip(output).to_owned()));
+    }
     checked_hook_json(output, data)
+}
+
+/// The daemon's answer for a watched app's call it could not review: only a
+/// warning for the user, and no decision. The bridge passes it on for an app
+/// it proves to be in Watch itself, as it does for an answer that says nothing.
+pub(crate) fn is_watch_warning(output: &str, data: &str) -> bool {
+    let event = event_name(data);
+    (event.name == DEFAULT_EVENT || event.is_permission())
+        && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(py_strip(output))
+            .is_ok_and(|reply| {
+                reply.len() == 1
+                    && reply
+                        .get("systemMessage")
+                        .is_some_and(|text| text.is_string())
+            })
 }
 
 fn checked_hook_json(output: &str, data: &str) -> Result<Option<String>, JsonFailure> {

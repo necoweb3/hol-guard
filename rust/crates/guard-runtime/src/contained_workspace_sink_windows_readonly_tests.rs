@@ -179,33 +179,24 @@ fn only_a_plan_for_the_same_sandbox_is_launched() {
 #[test]
 fn a_changed_answer_starts_nothing_and_the_same_one_runs() {
     let (_folder, workspace) = project();
-    let search_path = crate::windows_box::search_path();
     let mut ran = 0;
     for (program, script, expected) in [
         ("python3", "report.py", ROUTES[0]),
         ("node", "report.js", ROUTES[1]),
     ] {
         let payload = call(&format!("{program} {script}"));
-        let argv = direct(&format!("{program} {script}"), &workspace, HOME).unwrap();
+        let argv = direct(expected, &format!("{program} {script}"), &workspace, HOME).unwrap();
         let ask = |answers: [Option<Map<String, Value>>; 2]| {
             let mut asked = Vec::new();
             let mut answers = answers.into_iter();
-            let launch = authorized(
-                &payload,
-                &argv,
-                &workspace,
-                &search_path,
-                expected,
-                60,
-                |call| {
-                    asked.push(call["tool_input"]["command"].as_str().unwrap().to_owned());
-                    answers.next().flatten()
-                },
-            );
+            let launch = authorized(&payload, &argv, &workspace, expected, 60, |call| {
+                asked.push(call["tool_input"]["command"].as_str().unwrap().to_owned());
+                answers.next().flatten()
+            });
             (launch, asked)
         };
         let same = || Some(receipt(expected));
-        let (Some(launch), asked) = ask([same(), same()]) else {
+        let (Some(Ok(launch)), asked) = ask([same(), same()]) else {
             // This machine has no such interpreter the sandbox may start.
             continue;
         };
@@ -219,10 +210,16 @@ fn a_changed_answer_starts_nothing_and_the_same_one_runs() {
             "native_workspace_containment_required",
             expected.1,
         )));
-        assert_eq!(ask([changed.clone(), same()]).0, None);
-        assert_eq!(ask([same(), changed]).0, None);
-        assert_eq!(ask([None, same()]).0, None);
-        assert_eq!(ask([same(), None]).0, None);
+        for answers in [
+            [changed.clone(), same()],
+            [same(), changed],
+            [None, same()],
+            [same(), None],
+        ] {
+            // Refused, and not handed to the sink that follows this one.
+            let failure = ask(answers).0.expect("planned").unwrap_err();
+            assert_eq!(failure.site, Some(CHANGED));
+        }
 
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let started = Cell::new(false);

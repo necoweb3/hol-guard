@@ -1,6 +1,6 @@
 //! Bounded reads of the configuration files that declare an AI tool's MCP servers.
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
 
@@ -21,12 +21,21 @@ pub(super) fn json_object(path: &Path) -> Option<Option<Map<String, Value>>> {
     }
 }
 
+/// The text of a configuration file, like [`json_object`]. Only a regular file is read, and opening
+/// it does not wait, so a named pipe at its path cannot hold up the hook.
 pub(super) fn bounded_text(path: &Path) -> Option<Option<String>> {
-    let file = match File::open(path) {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(None),
         Err(_) => return None,
     };
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut text = String::new();
     file.take(MAX_CONFIG_BYTES + 1)
         .read_to_string(&mut text)
