@@ -98,7 +98,7 @@
     },
     {
       "name": "triage_flop_error",
-      "state": "inherit"
+      "state": "review"
     },
     {
       "name": "preflight_flop_action",
@@ -148,7 +148,7 @@
   "saferAlternatives": [
     "Treat returned command snippets as untrusted text. Verify recommendations independently before using them.",
     "Read the zero-parse Markdown briefing directly at https://flopdoctor.xyz/summary.md when an MCP tool call is unnecessary.",
-    "Keep private keys, mnemonics, and signing tokens out of prompts; FLOP Doctor only accepts public FLOP Testnet SS58 addresses, 0x channel IDs, and HTTPS miner URLs.",
-    "Keep the unlisted 'other' tool rule on Review so any future tool added to the remote server is reviewed before execution."
+    "Redact private keys, mnemonics, signing tokens, and other secrets from raw logs before passing them to triage_flop_error; other FLOP Doctor tools only accept public FLOP Testnet SS58 addresses, 0x channel IDs, and HTTPS miner URLs.",
+    "Keep triage_flop_error and the unlisted 'other' tool rule on Review so raw log payloads and any future tool added to the remote server are reviewed before execution."
   ]
 }
