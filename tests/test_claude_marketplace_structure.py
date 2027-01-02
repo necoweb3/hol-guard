@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from codex_plugin_scanner.artifact_graph import build_artifact_graph
-from codex_plugin_scanner.checks.claude import check_marketplace_structure
+from codex_plugin_scanner.checks.claude import run_claude_checks
 from codex_plugin_scanner.models import ScanOptions
 from codex_plugin_scanner.scanner import scan_plugin
 from tests.claude_marketplace_fixtures import write_marketplace as _write_marketplace
@@ -16,6 +16,10 @@ from tests.claude_marketplace_fixtures import write_target as _write_target
 from codex_plugin_scanner.ecosystems import native_projection
 from codex_plugin_scanner.ecosystems.claude import ClaudeAdapter
 from codex_plugin_scanner.ecosystems.types import Ecosystem, NormalizedPackage
+
+
+def check_marketplace_structure(package: NormalizedPackage):
+    return run_claude_checks(package, include_components=False)[2]
 
 
 def _marketplace(raw_manifest: dict[str, object], tmp_path: Path) -> NormalizedPackage:
@@ -28,7 +32,7 @@ def _marketplace(raw_manifest: dict[str, object], tmp_path: Path) -> NormalizedP
     )
 
 
-def test_marketplace_without_strict_passes(tmp_path: Path) -> None:
+def test_marketplace_without_strict_passes(tmp_path: Path, native_hook_force: Path) -> None:
     result = check_marketplace_structure(
         _marketplace(
             {
@@ -45,7 +49,7 @@ def test_marketplace_without_strict_passes(tmp_path: Path) -> None:
     assert result.findings == ()
 
 
-def test_marketplace_plugin_strict_boolean_passes(tmp_path: Path) -> None:
+def test_marketplace_plugin_strict_boolean_passes(tmp_path: Path, native_hook_force: Path) -> None:
     result = check_marketplace_structure(
         _marketplace(
             {
@@ -68,7 +72,7 @@ def test_marketplace_plugin_strict_boolean_passes(tmp_path: Path) -> None:
     assert result.findings == ()
 
 
-def test_marketplace_root_strict_without_plugins_still_reports_strict(tmp_path: Path) -> None:
+def test_marketplace_root_strict_without_plugins_still_reports_strict(tmp_path: Path, native_hook_force: Path) -> None:
     result = check_marketplace_structure(
         _marketplace(
             {
@@ -87,7 +91,7 @@ def test_marketplace_root_strict_without_plugins_still_reports_strict(tmp_path: 
     ]
 
 
-def test_marketplace_root_strict_is_rejected(tmp_path: Path) -> None:
+def test_marketplace_root_strict_is_rejected(tmp_path: Path, native_hook_force: Path) -> None:
     result = check_marketplace_structure(
         _marketplace(
             {
@@ -106,7 +110,7 @@ def test_marketplace_root_strict_is_rejected(tmp_path: Path) -> None:
     assert "plugins[]" in result.findings[0].description
 
 
-def test_marketplace_non_boolean_plugin_strict_is_rejected(tmp_path: Path) -> None:
+def test_marketplace_non_boolean_plugin_strict_is_rejected(tmp_path: Path, native_hook_force: Path) -> None:
     result = check_marketplace_structure(
         _marketplace(
             {
